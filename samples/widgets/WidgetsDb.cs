@@ -3,30 +3,73 @@ using Microsoft.EntityFrameworkCore;
 namespace VSharp.Samples;
 
 /// <summary>
-/// The mutable row Entity Framework tracks. Decisions go through <see cref="Widget"/>.
+/// The mutable row Entity Framework tracks. <see cref="Handle"/> is the only writer:
+/// it loads through <c>widget_of</c>, decides through <c>apply</c>, and stores the
+/// value from an <c>Ok</c>. A row that is not a widget throws <see cref="WidgetRowException"/>
+/// carrying the <see cref="RowError"/>. A refused command returns the <see cref="Rejection"/>
+/// and leaves the columns as they were.
 /// </summary>
 public sealed class WidgetEntity
 {
-    public long Id { get; set; }
-    public string? Sku { get; set; }
-    public long OnHand { get; set; }
-    public decimal Price { get; set; }
+    public int Id { get; private set; }
+    public string Sku { get; private set; } = "";
+    public long OnHand { get; private set; }
+    public decimal Price { get; private set; }
 
-    public decimal Worth() => Verified().worth();
+    public WidgetEntity(int id, string sku, long onHand, decimal price)
+    {
+        Id = id;
+        Sku = sku;
+        OnHand = onHand;
+        Price = price;
+    }
 
-    public void Reprice(decimal price) => Apply(Verified().repriced(price));
+    public decimal Worth() => Loaded().worth();
 
-    public void Restock(long amount) => Apply(Verified().restocked(amount));
+    public Rejection? Handle(Command cmd)
+    {
+        switch (Widgets.apply(Loaded(), cmd))
+        {
+            case Ok<Widget, Rejection> ok:
+                Store(ok.value);
+                return null;
+            case Err<Widget, Rejection> err:
+                return err.error;
+            default:
+                throw new InvalidOperationException($"Unexpected apply result {cmd.GetType().Name}.");
+        }
+    }
 
-    /// <summary>A missing sku is an empty one, which the Widget constructor rejects.</summary>
-    private Widget Verified() => new(Sku ?? "", OnHand, Price);
+    private Widget Loaded()
+    {
+        switch (Widgets.widget_of(Sku, OnHand, Price))
+        {
+            case Ok<Widget, RowError> ok:
+                return ok.value;
+            case Err<Widget, RowError> err:
+                throw new WidgetRowException(err.error);
+            default:
+                throw new InvalidOperationException("Unexpected widget_of result.");
+        }
+    }
 
-    private void Apply(Widget next)
+    private void Store(Widget next)
     {
         Sku = next.sku;
         OnHand = next.on_hand;
         Price = next.price;
     }
+}
+
+/// <summary>A stored row failed <c>widget_of</c>. The columns are left unchanged.</summary>
+public sealed class WidgetRowException : Exception
+{
+    public WidgetRowException(RowError error) : base($"Row is not a widget: {error}")
+    {
+        Error = error;
+    }
+
+    public RowError Error { get; }
 }
 
 public sealed class WidgetsDb : DbContext

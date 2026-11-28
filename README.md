@@ -80,63 +80,37 @@ The syntax has one way to say each thing, chosen so a model has fewer silent mis
 
 ## A verified class inside a C# entity
 
-Entity Framework tracks a mutable row. The decisions live on a V# class. The class is immutable, and its constructor checks the invariants. The entity rebuilds that value from its columns, calls a proved method, and copies the result back onto the row.
+Entity Framework tracks a mutable row. The decisions live on a V# class. C# crosses the boundary at two functions, and neither has a `requires` clause. `widget_of` turns columns into a `Widget` or a `RowError`. `apply` takes a command and returns the next `Widget` or a `Rejection`. The contract says a command is refused exactly when `accepts` is false, and on success it pins every field of the next value.
 
-`samples/widgets` is the example. `Widget` is the proved class:
+`samples/widgets` is the example.
 
 ```
-class Widget(sku: String, on_hand: Int, price: Decimal) {
-  invariant str_len(self.sku) > 0
-  invariant self.on_hand >= 0
-  invariant self.price >= 0m
-
-  fn worth(self) -> Decimal
-    ensures result == self.price * to_decimal(self.on_hand)
-    ensures result >= 0m
-  {
-    return self.price * to_decimal(self.on_hand)
+fn apply(w: Widget, cmd: Command) -> Result[Widget, Rejection]
+  ensures match result {
+    Ok(next) => accepts(w, cmd) && step(w: w, cmd: cmd, next: next),
+    Err(why) => !accepts(w, cmd)
   }
-
-  fn repriced(self, price: Decimal) -> Widget
-    requires price >= 0m
-    ensures result.sku == self.sku
-    ensures result.on_hand == self.on_hand
-    ensures result.price == price
-  {
-    return self with { price: price }
-  }
-
-  fn restocked(self, amount: Int) -> Widget
-    requires amount >= 0
-    ensures result.sku == self.sku
-    ensures result.price == self.price
-    ensures result.on_hand == self.on_hand + amount
-  {
-    return self with { on_hand: self.on_hand + amount }
-  }
-}
 ```
 
-`WidgetEntity` is the tracked row. `Worth`, `Reprice`, and `Restock` are the paths that use the proved class. The entity's id stays in C#.
+`WidgetEntity` keeps the columns private. `Handle` is the only method that writes them: one load, one call to `apply`, and one store, and the store runs only for `Ok`.
 
 ```csharp
-public decimal Worth() => Verified().worth();
-
-public void Reprice(decimal price) => Apply(Verified().repriced(price));
-
-public void Restock(long amount) => Apply(Verified().restocked(amount));
-
-private Widget Verified() => new(Sku ?? "", OnHand, Price);
-
-private void Apply(Widget next)
+public Rejection? Handle(Command cmd)
 {
-    Sku = next.sku;
-    OnHand = next.on_hand;
-    Price = next.price;
+    switch (Widgets.apply(Loaded(), cmd))
+    {
+        case Ok<Widget, Rejection> ok:
+            Store(ok.value);
+            return null;
+        case Err<Widget, Rejection> err:
+            return err.error;
+        default:
+            throw new InvalidOperationException($"Unexpected apply result {cmd.GetType().Name}.");
+    }
 }
 ```
 
-`Verified()` runs the `Widget` constructor, so a blank sku or a negative price fails before `worth` or `repriced` runs. `repriced` checks `price >= 0` at the public entry point, and `restocked` checks `amount >= 0`. `Apply` copies the returned value onto the columns Entity Framework saves. A later call checks whatever is in those columns.
+A row that fails `widget_of` throws `WidgetRowException` with the `RowError`. A refused command returns the `Rejection` and leaves the columns unchanged. The per-command methods (`repriced`, `restocked`, `shipped`) keep their own `requires` for V# callers. The entity does not call them.
 
 ## Build and run
 
@@ -237,4 +211,4 @@ Install steps are in each directory's README.
 - [SPEC.md](SPEC.md) is the language: syntax, contracts, verification, effects, and the IL the compiler emits.
 - [docs/vsharp-primer.html](docs/vsharp-primer.html) is an introduction for C# developers, built around the verifier.
 - [examples/bank.md](examples/bank.md) walks through a transfer function, with the real compiler output from each wrong version.
-- `samples/` is one file per feature. `samples/search.vs` is the binary search above, proved. `samples/orders` keeps Entity Framework on the C# side of an `OrderStore` contract. `samples/widgets` is the entity pattern above: a tracked row rebuilds a proved `Widget` and copies the result back.
+- `samples/` is one file per feature. `samples/search.vs` is the binary search above, proved. `samples/orders` keeps Entity Framework on the C# side of an `OrderStore` contract. `samples/widgets` is the entity pattern above: `Handle` loads with `widget_of`, decides with `apply`, and stores only an accepted widget.

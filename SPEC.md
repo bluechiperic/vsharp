@@ -685,7 +685,7 @@ dotnet run --project src/VSharp.Compiler -- run samples/train.vs
 | `exceptions.vs` | Exceptions with `throws ... when` conditions, a guarded call that needs no `try`, catch-precise `ensures`, propagation, `break`/`continue` across `try`, a bound .NET exception (`FormatException` from `Decimal.Parse`), an interface method that throws, `await` inside `try` and `catch` |
 | `scheduling/` | A three-file module porting recurrence, appointment-status and authorization-limit logic |
 | `orders/Orders.vs` | An Entity Framework boundary: `OrderStore` is implemented in C#, and the decisions are proved from its contract |
-| `widgets/Widgets.vs` | A C# entity rebuilds a V# `Widget` from its columns and calls the proved methods |
+| `widgets/Widgets.vs` | `apply` and `widget_of` return a `Result`. A C# entity loads and stores through those two functions |
 
 ### Diagnostics
 
@@ -758,7 +758,7 @@ Every diagnostic has a stable code, a source span and, where one applies, a hint
 
 ### Tests
 
-`dotnet test tests/VSharp.Tests` runs 97 tests:
+`dotnet test tests/VSharp.Tests` runs 112 tests:
 
 - Each sample verifies, compiles and prints the expected output, and the training sample learns XOR.
 - Each program in `tests/cases/fail` is rejected with exactly its expected codes. There is one case per verification and type error.

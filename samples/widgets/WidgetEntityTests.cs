@@ -1,6 +1,5 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
-using VSharp.Runtime;
 
 namespace VSharp.Samples;
 
@@ -17,36 +16,89 @@ public sealed class WidgetEntityTests : IDisposable
         using var db = new WidgetsDb(_options);
         db.Database.EnsureCreated();
         db.Widgets.AddRange(
-            new WidgetEntity { Id = 1, Sku = "bolt", OnHand = 4, Price = 1.25m },
-            new WidgetEntity { Id = 2, Sku = "bad", OnHand = 4, Price = -1m },
-            new WidgetEntity { Id = 3, Sku = "", OnHand = 1, Price = 1m });
+            new WidgetEntity(1, "bolt", 4, 1.25m),
+            new WidgetEntity(2, "bad", 4, -1m),
+            new WidgetEntity(3, "", 1, 1m),
+            new WidgetEntity(4, "bolt", -2, 1m));
         db.SaveChanges();
     }
 
     public void Dispose() => _connection.Dispose();
 
     [Fact]
-    public void Worth_is_the_proved_product_of_the_columns()
+    public void Worth_is_the_proved_product_of_a_valid_row()
     {
         using var db = Open();
-        var bolt = db.Widgets.Single(w => w.Id == 1);
-        Assert.Equal(5.00m, bolt.Worth());
+        Assert.Equal(5.00m, db.Widgets.Single(w => w.Id == 1).Worth());
     }
 
     [Fact]
-    public void Reprice_copies_the_proved_widget_back_onto_the_row()
+    public void Reprice_stores_the_accepted_widget()
     {
         using (var db = Open())
         {
             var bolt = db.Widgets.Single(w => w.Id == 1);
-            var rejected = Assert.Throws<ContractViolationException>(() => bolt.Reprice(-1m));
-            Assert.Contains("price >= 0m", rejected.Message);
-            Assert.Equal(1.25m, bolt.Price);
-
-            bolt.Reprice(2.00m);
+            Assert.Null(bolt.Handle(new Reprice(2.00m)));
             Assert.Equal(2.00m, bolt.Price);
             Assert.Equal(4L, bolt.OnHand);
+            Assert.Equal("bolt", bolt.Sku);
             Assert.Equal(8.00m, bolt.Worth());
+            db.SaveChanges();
+        }
+
+        using var check = Open();
+        var saved = check.Widgets.Single(w => w.Id == 1);
+        Assert.Equal(2.00m, saved.Price);
+        Assert.Equal(4L, saved.OnHand);
+        Assert.Equal("bolt", saved.Sku);
+    }
+
+    [Fact]
+    public void Restock_stores_the_accepted_widget()
+    {
+        using (var db = Open())
+        {
+            var bolt = db.Widgets.Single(w => w.Id == 1);
+            Assert.Null(bolt.Handle(new Restock(3)));
+            Assert.Equal(7L, bolt.OnHand);
+            Assert.Equal(1.25m, bolt.Price);
+            db.SaveChanges();
+        }
+
+        using var check = Open();
+        Assert.Equal(7L, check.Widgets.Single(w => w.Id == 1).OnHand);
+    }
+
+    [Fact]
+    public void Ship_stores_the_accepted_widget()
+    {
+        using (var db = Open())
+        {
+            var bolt = db.Widgets.Single(w => w.Id == 1);
+            Assert.Null(bolt.Handle(new Ship(1)));
+            Assert.Equal(3L, bolt.OnHand);
+            Assert.Equal(1.25m, bolt.Price);
+            db.SaveChanges();
+        }
+
+        using var check = Open();
+        Assert.Equal(3L, check.Widgets.Single(w => w.Id == 1).OnHand);
+    }
+
+    [Fact]
+    public void A_rejected_command_leaves_the_columns_unchanged()
+    {
+        using (var db = Open())
+        {
+            var bolt = db.Widgets.Single(w => w.Id == 1);
+            Assert.IsType<NegativePrice>(bolt.Handle(new Reprice(-1m)));
+            Assert.IsType<NegativeAmount>(bolt.Handle(new Restock(-1)));
+            var shortBy = Assert.IsType<InsufficientStock>(bolt.Handle(new Ship(5)));
+            Assert.Equal(1L, shortBy.short_by);
+            Assert.IsType<NegativeAmount>(bolt.Handle(new Ship(-1)));
+            Assert.Equal("bolt", bolt.Sku);
+            Assert.Equal(4L, bolt.OnHand);
+            Assert.Equal(1.25m, bolt.Price);
             db.SaveChanges();
         }
 
@@ -54,40 +106,27 @@ public sealed class WidgetEntityTests : IDisposable
         var saved = check.Widgets.Single(w => w.Id == 1);
         Assert.Equal("bolt", saved.Sku);
         Assert.Equal(4L, saved.OnHand);
-        Assert.Equal(2.00m, saved.Price);
+        Assert.Equal(1.25m, saved.Price);
     }
 
     [Fact]
-    public void Restock_adds_the_proved_amount_and_rejects_a_negative_one()
+    public void A_bad_row_surfaces_the_row_error_and_is_not_rewritten()
     {
         using var db = Open();
-        var bolt = db.Widgets.Single(w => w.Id == 1);
-        var rejected = Assert.Throws<ContractViolationException>(() => bolt.Restock(-1));
-        Assert.Contains("amount >= 0", rejected.Message);
-        Assert.Equal(4L, bolt.OnHand);
-
-        bolt.Restock(3);
-        Assert.Equal(7L, bolt.OnHand);
-        Assert.Equal(1.25m, bolt.Price);
-        Assert.Equal(8.75m, bolt.Worth());
-    }
-
-    [Fact]
-    public void A_row_that_breaks_an_invariant_fails_before_the_method_runs()
-    {
-        using var db = Open();
-        var negative = db.Widgets.Single(w => w.Id == 2);
-        var price = Assert.Throws<ContractViolationException>(() => negative.Worth());
-        Assert.Contains("self.price >= 0m", price.Message);
+        var negativePrice = db.Widgets.Single(w => w.Id == 2);
+        var price = Assert.Throws<WidgetRowException>(() => negativePrice.Handle(new Reprice(1m)));
+        Assert.IsType<NegativeRowPrice>(price.Error);
+        Assert.Equal(-1m, negativePrice.Price);
 
         var blank = db.Widgets.Single(w => w.Id == 3);
-        var sku = Assert.Throws<ContractViolationException>(() => blank.Worth());
-        Assert.Contains("str_len(self.sku) > 0", sku.Message);
+        var sku = Assert.Throws<WidgetRowException>(() => blank.Worth());
+        Assert.IsType<BlankSku>(sku.Error);
+        Assert.Equal("", blank.Sku);
 
-        var bolt = db.Widgets.Single(w => w.Id == 1);
-        bolt.OnHand = -1;
-        var onHand = Assert.Throws<ContractViolationException>(() => bolt.Worth());
-        Assert.Contains("self.on_hand >= 0", onHand.Message);
+        var negativeOnHand = db.Widgets.Single(w => w.Id == 4);
+        var onHand = Assert.Throws<WidgetRowException>(() => negativeOnHand.Handle(new Restock(1)));
+        Assert.IsType<NegativeOnHand>(onHand.Error);
+        Assert.Equal(-2L, negativeOnHand.OnHand);
     }
 
     private WidgetsDb Open() => new(_options);

@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>VSharp.Samples</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.15" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VSharp.Compiler\VSharp.Compiler.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\..\src\VSharp.Runtime\VSharp.Runtime.csproj" />
+    <Reference Include="Orders">
+      <HintPath>$(IntermediateOutputPath)orders\Orders.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- The verified module is an input of this project. vsharpc writes Orders.dll, and the adapter compiles against it. -->
+  <Target Name="CompileOrders" BeforeTargets="ResolveAssemblyReferences" DependsOnTargets="ResolveProjectReferences">
+    <PropertyGroup>
+      <_VSharpCompilerDll>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\src\VSharp.Compiler\bin\$(Configuration)\net10.0\vsharpc.dll'))</_VSharpCompilerDll>
+      <_OrdersOut>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)orders'))</_OrdersOut>
+      <_OrdersDll>$(_OrdersOut)\Orders.dll</_OrdersDll>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_VSharpCompilerDll)')" Text="vsharpc was not built at $(_VSharpCompilerDll)." />
+    <MakeDir Directories="$(_OrdersOut)" />
+    <Exec Command="dotnet exec &quot;$(_VSharpCompilerDll)&quot; build &quot;$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)Orders.vs'))&quot; --out &quot;$(_OrdersDll)&quot;" />
+  </Target>
+
+  <Target Name="CleanOrders" BeforeTargets="Clean">
+    <RemoveDir Directories="$(IntermediateOutputPath)orders" />
+  </Target>
+
+</Project>

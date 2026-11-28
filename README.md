@@ -177,4 +177,4 @@ Install steps are in each directory's README.
 - [SPEC.md](SPEC.md) is the language: syntax, contracts, verification, effects, and the IL the compiler emits.
 - [docs/vsharp-primer.html](docs/vsharp-primer.html) is an introduction for C# developers, built around the verifier.
 - [examples/bank.md](examples/bank.md) walks through a transfer function, with the real compiler output from each wrong version.
-- `samples/` is one file per feature. `samples/search.vs` is the binary search above, proved.
+- `samples/` is one file per feature. `samples/search.vs` is the binary search above, proved. `samples/orders` keeps Entity Framework on the C# side of an `OrderStore` contract and proves the decisions made from the values that contract returns.

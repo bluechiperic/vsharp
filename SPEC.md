@@ -657,6 +657,7 @@ dotnet run --project src/VSharp.Compiler -- run samples/train.vs
 | `async.vs` | `async` functions, an async interface method and its implementation, `await` in loops and `match` arms, an `async` `extern` binding `Task.Delay`, an `async` `main` |
 | `exceptions.vs` | Exceptions with `throws ... when` conditions, a guarded call that needs no `try`, catch-precise `ensures`, propagation, `break`/`continue` across `try`, a bound .NET exception (`FormatException` from `Decimal.Parse`), an interface method that throws, `await` inside `try` and `catch` |
 | `scheduling/` | A three-file module porting recurrence, appointment-status and authorization-limit logic |
+| `orders/Orders.vs` | An Entity Framework boundary: `OrderStore` is implemented in C#, and the decisions are proved from its contract |
 
 ### Diagnostics
 
@@ -761,6 +762,6 @@ The compiler is in `src/VSharp.Compiler`, the runtime library in `src/VSharp.Run
 - **Classes and interfaces** are not generic, classes are sealed and immutable, and there is no inheritance between classes or between interfaces. Recursion through an interface method is rejected rather than proved. Attribute arguments are limited to literals, enum members and arrays (no `typeof`), and attributes cannot be placed on the module class or the assembly.
 - **Async** is sequential: there is no `Task.WhenAll`-style concurrency, no cancellation token, no generic async function, and `await` is a statement, not an expression. Concurrency belongs in the C# shell, which can start several V# tasks and await them together.
 - **Exceptions** have no `finally` and no rethrow-as-is, are not values, and cannot be generic. A `when` condition reads only the parameters, so "thrown when the lookup fails" must be phrased through a spec function of the inputs. The verifier knows when an exception was thrown, not what its fields hold. Bound .NET exceptions carry only their message.
-- **Not in the language, by design.** Mutable objects and class inheritance stay in C#. The intended split is a thin C# shell (controllers, data access, logging, dependency-injection setup) around a verified V# core of decisions; V# interfaces and classes are the seams between the two.
+- **Not in the language, by design.** Mutable objects and class inheritance stay in C#. The intended split is a thin C# shell (controllers, data access, logging, dependency-injection setup) around a verified V# core of decisions; V# interfaces and classes are the seams between the two. `samples/orders` is that split for Entity Framework: the adapter maps rows to `Order` values, and the module proves the decisions.
 - **`extern`** binds static methods and properties whose signatures use only `Int`, `Int32`, `Float`, `Bool`, `String`, `Decimal`, `Date`, `Unit` and arrays of those, or, for an `async` extern, a `Task` of one of them.
 - **`device`** accelerates `Float32` matmul, elementwise operations, `add_bias` and `transpose`; `softmax`, reductions and `Float64` work run on the host.

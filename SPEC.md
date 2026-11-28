@@ -74,9 +74,12 @@ exception := 'exception' Ident ('(' fields? ')')? | 'exception' Ident 'from' Str
 attr      := '@' dotted ('(' args? ')')?            -- a .NET attribute
 dotted    := Ident ('.' Ident)*
 
-typedecl  := 'type' Ident tparams? '=' ( '{' fields? '}'                      -- record
-                                       | ('|' Ident ('(' fields? ')')?)+      -- union
-                                       | type 'where' expr )                  -- refinement
+typedecl  := 'type' Ident tparams? ('where' constraint (',' constraint)*)? '='
+                 ( '{' fields? '}'                                            -- record
+                 | ('|' Ident ('(' fields? ')')?)+                            -- union
+                 | type 'where' expr )                                        -- refinement
+           | 'type' Ident 'from' String                                       -- a .NET enum
+constraint := Ident ':' ('equatable' | 'ordered' | Ident)                     -- Ident is an interface
 tparams   := '[' Ident (',' Ident)* ']'
 fields    := field (',' field)*          field := attr* Ident ':' type
 
@@ -96,15 +99,19 @@ params    := param (',' param)*          param := attr* Ident ':' type
 clause    := 'requires' expr | 'ensures' expr | 'decreases' expr (',' expr)*
            | 'effects' ('io' | 'device' | 'async') (',' ...)* | 'total'
            | 'throws' Ident ('when' expr)?
+           | 'where' constraint (',' constraint)*
 
 type      := 'Int' | 'Int32' | 'Bool' | 'Unit' | 'Float' | 'Decimal' | 'String' | 'Date'
            | 'Array' '[' type ']' | 'Map' '[' type ',' type ']' | 'Set' '[' type ']'
            | 'Tensor' '[' (('Float32' | 'Float64') ';')? (dim (',' dim)*)? ']'
            | Ident ('[' type (',' type)* ']')?
+           | '(' type ',' type (',' type)* ')'                                 -- tuple, 2 to 7 components
 dim       := dterm ('+' dterm)*      dterm := datom ('*' datom)*      datom := IntLit | Ident | '(' dim ')'
 
 block     := '{' stmt* '}'
 stmt      := 'ghost'? ('let' | 'var') Ident (':' type)? '=' value
+           | 'let' '(' Ident (',' Ident)+ ')' '=' value                        -- tuple components
+           | fn                                                                -- local function, inside a block
            | 'set' Ident '=' value
            | 'if' expr block ('else' (block | if-stmt))?
            | 'while' expr ('invariant' expr | 'decreases' expr (',' expr)*)* block
@@ -115,8 +122,13 @@ stmt      := 'ghost'? ('let' | 'var') Ident (':' type)? '=' value
            | 'throw' Ident ('(' args? ')')?
            | 'try' block ('catch' Ident ('(' binder (',' binder)* ')')? block)+     binder := Ident | '_'
 value     := expr | 'await' call                   -- 'await' only as a whole statement value
-pattern   := alt ('|' alt)*
-alt       := '_' | literal | Ident ('(' Ident (',' Ident)* ')')?
+pattern   := alt ('|' alt)* ('when' expr)?
+alt       := '_' | literal | Ident | Ident '.' Ident
+           | Ident '(' Ident (',' Ident)* ')'                                 -- union case, positional
+           | Ident '(' Ident ':' pattern (',' Ident ':' pattern)* ')'         -- record fields
+           | ('<' | '>' | '<=' | '>=' | '==' | '!=') expr                      -- relational test
+           | '[' (pattern (',' pattern)*)? (','? '..' pattern)? ']'           -- array; '..' is the rest
+           | '(' pattern ',' pattern (',' pattern)* ')'                       -- tuple
 literal   := '-'? IntLit | '-'? DecLit | StrLit | 'true' | 'false'
 
 expr      := or ('==>' expr)?                      -- right associative
@@ -126,11 +138,16 @@ cmp       := sum (('==' | '!=' | '<' | '<=' | '>' | '>=') sum)?     -- not chain
 sum       := term (('+' | '-') term)*
 term      := unary (('*' | '/' | '%') unary)*
 unary     := ('-' | '!') unary
-           | primary ('[' expr ']' | '.' Ident | '.' Ident '(' args? ')'                -- field, method call
+           | primary ('[' expr ']' | '[' '^' expr ']' | '[' expr? '..' expr? ']'       -- index, from the end, slice
+                      | '.' Ident | '.' IntLit | '.' Ident '(' args? ')'                 -- field, tuple component, call
                       | 'with' '{' Ident ':' expr (',' Ident ':' expr)* '}')*
 primary   := IntLit | FloatLit | DecLit | StrLit | 'true' | 'false' | '()' | 'result' | 'self' | '?' Ident
            | Ident '=>' expr | '(' Ident (',' Ident)* ')' '=>' expr                 -- lambda, builtin arguments only
-           | Ident | Ident ('[' dims ']')? '(' args? ')'  | '(' expr ')' | '[' (expr (',' expr)*)? ']'
+           | Ident | Ident ('[' dims ']')? '(' args? ')'  | '(' expr ')' | '(' expr (',' expr)+ ')'
+           | '[' ( '..'? expr (',' '..'? expr)*)? ']'                          -- '..e' spreads an array
+           | 'from' Ident 'in' expr ('from' Ident 'in' expr)*                 -- query, only when 'in' follows
+                 ('where' expr)* ('orderby' expr 'descending'?)?
+                 ( 'select' expr | 'group' Ident 'by' expr )
            | 'if' expr 'then' expr 'else' expr
            | 'match' expr '{' pattern '=>' expr (',' pattern '=>' expr)* ','? '}'
            | ('forall' | 'exists') Ident 'in' sum '..' sum ':' expr                 -- bounded
@@ -141,7 +158,7 @@ primary   := IntLit | FloatLit | DecLit | StrLit | 'true' | 'false' | '()' | 're
 args      := arg (',' arg)*        arg := (Ident ':')? expr
 ```
 
-Comments are `//` to end of line. Whitespace, including newlines, is insignificant. `total`, `grad`, `wrt`, `from`, `trigger`, `use`, `class`, `interface`, `implements`, `await`, `exception`, `throws`, `when`, `throw`, `try` and `catch` are contextual: they are keywords only where the grammar expects them, so `grad` remains usable as a variable name.
+Comments are `//` to end of line. Whitespace, including newlines, is insignificant. `total`, `grad`, `wrt`, `from`, `trigger`, `use`, `class`, `interface`, `implements`, `await`, `exception`, `throws`, `when`, `throw`, `try` and `catch` are contextual: they are keywords only where the grammar expects them, so `grad` remains usable as a variable name. A query is recognized only when `from` is followed by a name and `in`; `orderby`, `select`, `group`, `by` and `descending` are names everywhere else. `from` stays a legal field and parameter name.
 
 `DecLit` is a decimal literal with an `m` suffix (`12.50m`); its scale is kept, as in C#. `StrLit` is double-quoted with the escapes `\" \\ \n \t \r \0 \{ \}`, and `{expr}` inside it interpolates any value through `to_str`: `"{name} owes {fee}"`. An interpolated expression cannot itself contain a string literal or a brace. An integer literal takes the type its context expects (`Int`, `Int32` or `Decimal`).
 
@@ -182,6 +199,8 @@ Comments are `//` to end of line. Whitespace, including newlines, is insignifica
 | `type Nat = Int where self >= 0` | Refinement type: the base type plus a predicate | The base type |
 | `class C(x: Int) implements I { ... }` | Immutable record with invariants and methods ([section 3.2](#32-classes-and-interfaces)) | `public sealed class C : I`, with instance methods |
 | `interface I { fn m(self) -> T ... }` | Method signatures with contracts | `public interface I` |
+| `(Int, String)` | Tuple of 2 to 7 components. `==` compares them structurally. `t.0` is the first component. `let (a, b) = t` names them. | `System.ValueTuple<...>` |
+| `type Day from "System.DayOfWeek"` | A .NET enum: a closed set of named integers. `Day.Sunday` is a value; `match` is exhaustive over the members. | The CLR enum |
 
 The prelude defines `type Option[T] = | None | Some(value: T)` and `type Result[T, E] = | Ok(value: T) | Err(error: E)`.
 
@@ -189,13 +208,15 @@ There is no `null`, no subtyping other than a class implementing an interface, a
 
 **Construction and access.** Records and cases are built by calling their name: `Point(x: 1, y: 2)`, `Some(3)`, `None`. Fields are read with `p.x`. Union values are taken apart only with `match`, which must cover every case once (or end with `_`); a missing case is a compile error (`TN2016`). Type arguments are inferred from the arguments and, failing that, from the expected type, so `first([])` has type `Option[Int]` where an `Option[Int]` is expected.
 
-**Equality.** `==` compares numbers (`Float` by IEEE rules, so `NaN != NaN`; `Decimal` by value, so `1.0m == 1m`), `Bool`, `String` (ordinally), `Date`, and records, unions and type parameters structurally, in code and in specifications alike. Arrays, maps and sets are compared with builtins, not `==`.
+**Equality.** `==` compares numbers (`Float` by IEEE rules, so `NaN != NaN`; `Decimal` by value, so `1.0m == 1m`), `Bool`, `String` (ordinally), `Date`, records, unions, enums and tuples. A type parameter compares in code only under `where T: equatable`, and orders with `<` only under `where T: ordered` (`Int`, `Int32`, `Decimal`, `Date`, `String`; not `Float`). In a specification, a type parameter still compares structurally. Arrays, maps and sets are compared with builtins, not `==`.
 
 **Updating records.** `p with { x: 3 }` is a copy of `p` with field `x` replaced; the other fields are unchanged, and field refinements are proved for the new value.
 
 **Constants.** `const LIMIT: Decimal = 2m` is a module-level value built from literals, earlier constants, operators, constructors and builtins (`TN2025`). The verifier knows its value exactly.
 
-**Arrays.** `update(a, i, v)` returns a new array; `fill(n, v)` creates one; `a[i]` reads; `len(a)` is the length. Because there is no in-place mutation, two names can never refer to storage that changes underneath one of them.
+**Arrays.** `update(a, i, v)` returns a new array; `fill(n, v)` creates one; `a[i]` reads; `len(a)` is the length. `a[i..j]` is the half-open slice from `i` inclusive to `j` exclusive, the same convention as `for i in lo..hi`; a missing bound is `0` or `len(a)`. `a[^k]` is the element `k` places from the end, with `k` starting at 1. `[..a, x, ..b]` concatenates. Each of these is an exact array, and an index or slice that might fall outside is `TN3007`. Because there is no in-place mutation, two names can never refer to storage that changes underneath one of them.
+
+**Constraints, calls and local functions.** `where T: equatable`, `where T: ordered` and `where T: Shape` on a function or a type say what a type parameter supports. A caller must pass a type that has it. `xs.filter(x => x > 0)` is the call `filter(xs, x => x > 0)`; a class or interface method of that name wins. A `fn` inside a function is verified on its own and may read enclosing `let`s and parameters, which become extra parameters. Capturing a `var` is `TN2013`. `from x in xs where x > 0 orderby x descending select x` is another spelling of `map`, `filter`, `sort_by`, `flat_map` and `group_by`, and it builds the array immediately.
 
 **Refinement types.** A refinement can be used anywhere a type can, except as a type argument (`Array[Nat]` is `TN2020`; write the quantifier instead). Wherever a value flows into a refined type (an argument, a return, a field, an assignment) the verifier proves the predicate (`TN3014`); wherever a refined value is read it is assumed. At public entry points the predicate is also checked at run time ([section 7](#7-compilation-to-il)).
 
@@ -559,6 +580,12 @@ fn twice(src: Source, key: Int) -> Int effects async
 | `for`, `break`, `continue` | Branches; an array loop reads the length once |
 | `map`, `filter`, `fold` and the other lambda builtins | Inlined loops; sorting, grouping and `flat_map` then call `VSharp.Runtime.Rt` |
 | `take`, `skip`, `distinct` | Calls into `VSharp.Runtime.Rt` |
+| `(A, B)`, `t.0`, `let (a, b) = e` | `System.ValueTuple`; components are its fields |
+| `a[i..j]`, `a[^k]`, `[..a, x]` | `Rt.Slice`, the index `len-k`, and `Rt.Append` / `Rt.Concat` |
+| `type E from "Ns.Enum"` | The CLR enum; `match` compares its integer |
+| `xs.filter(...)` | The call `filter(xs, ...)`, unless a method of that name exists |
+| A local `fn` | A method of the module; each captured `let` is an extra parameter |
+| `from x in xs where p select e` | The array builtin that spelling stands for |
 | `const` | Inlined: each use evaluates the constant's expression in place |
 | `update`, `fill`, tensor operations, `print` | Calls into `VSharp.Runtime` (`TensorOps`, or `DeviceOps` in `device` functions) |
 | `assert`, `invariant`, `decreases`, quantifiers, ghost statements, lemma calls | Nothing: proved, then erased |
@@ -763,5 +790,5 @@ The compiler is in `src/VSharp.Compiler`, the runtime library in `src/VSharp.Run
 - **Async** is sequential: there is no `Task.WhenAll`-style concurrency, no cancellation token, no generic async function, and `await` is a statement, not an expression. Concurrency belongs in the C# shell, which can start several V# tasks and await them together.
 - **Exceptions** have no `finally` and no rethrow-as-is, are not values, and cannot be generic. A `when` condition reads only the parameters, so "thrown when the lookup fails" must be phrased through a spec function of the inputs. The verifier knows when an exception was thrown, not what its fields hold. Bound .NET exceptions carry only their message.
 - **Not in the language, by design.** Mutable objects and class inheritance stay in C#. The intended split is a thin C# shell (controllers, data access, logging, dependency-injection setup) around a verified V# core of decisions; V# interfaces and classes are the seams between the two. `samples/orders` is that split for Entity Framework: the adapter maps rows to `Order` values, and the module proves the decisions.
-- **`extern`** binds static methods and properties whose signatures use only `Int`, `Int32`, `Float`, `Bool`, `String`, `Decimal`, `Date`, `Unit` and arrays of those, or, for an `async` extern, a `Task` of one of them.
+- **`extern`** binds static methods and properties whose signatures use only `Int`, `Int32`, `Float`, `Bool`, `String`, `Decimal`, `Date`, `Unit`, arrays of those, and enums declared with `from`, or, for an `async` extern, a `Task` of one of them. A tuple has at most 7 components. `ordered` does not include `Float`. A query groups only the name its `from` introduced.
 - **`device`** accelerates `Float32` matmul, elementwise operations, `add_bias` and `transpose`; `softmax`, reductions and `Float64` work run on the host.

@@ -102,7 +102,7 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
         {
             var checks = entryChecks && NeedsEntryCheck(f);
             var host = f.IsMethod ? _types[f.Owner!] : type;
-            var name = f.Member ?? f.Name;
+            var name = f.SourceName != null ? f.Name : f.Member ?? f.Name;
             var impl = DefineMethod(host, checks ? name + "$impl" : name, f, checks ? MethodAttributes.Assembly : MethodAttributes.Public, attributes: !checks);
             _impls[f] = impl;
             var pub = checks ? DefineMethod(host, name, f, MethodAttributes.Public, attributes: true) : impl;
@@ -191,7 +191,7 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
 
     private void DefineTypes()
     {
-        foreach (var t in module.Types.Where(t => t.Kind != TypeKind.Refinement))
+        foreach (var t in module.Types.Where(t => t.Kind != TypeKind.Refinement && t.Kind != TypeKind.Enum))
         {
             var attrs = t.Kind == TypeKind.Interface ? TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract
                 : TypeAttributes.Public | TypeAttributes.Class | (t.Kind == TypeKind.Union ? TypeAttributes.Abstract : TypeAttributes.Sealed);
@@ -385,11 +385,23 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
         TK.Set => typeof(Set<>).MakeGenericType(Clr(t.Elem!, gps)),
         TK.Tensor => t.ElemType == ElemType.Float64 ? typeof(Tensor<double>) : typeof(Tensor<float>),
         TK.Param => gps[t.Name!],
+        TK.Named when t.Decl?.Kind == TypeKind.Enum => t.Decl.EnumClr!,
         TK.Named => t.Args.Count == 0 ? _types[t.Decl!] : _types[t.Decl!].MakeGenericType(t.Args.Select(a => Clr(a, gps)).ToArray()),
+        TK.Tuple => ValueTupleOf(t.Args.Select(a => Clr(a, gps)).ToArray()),
         _ => throw new InvalidOperationException($"no CLR type for {t}"),
     };
 
     private Type Clr(TType t) => Clr(t, _gps);
+
+    private static Type ValueTupleOf(Type[] args) => args.Length switch
+    {
+        2 => typeof(ValueTuple<,>).MakeGenericType(args),
+        3 => typeof(ValueTuple<,,>).MakeGenericType(args),
+        4 => typeof(ValueTuple<,,,>).MakeGenericType(args),
+        5 => typeof(ValueTuple<,,,,>).MakeGenericType(args),
+        6 => typeof(ValueTuple<,,,,,>).MakeGenericType(args),
+        _ => typeof(ValueTuple<,,,,,,>).MakeGenericType(args),
+    };
 
     private Type CaseType(CaseInfo info, TType owner) =>
         owner.Args.Count == 0 ? info.Type : info.Type.MakeGenericType(owner.Args.Select(Clr).ToArray());
@@ -761,6 +773,20 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
                 E(l.Init);
                 _il.Emit(OpCodes.Stloc, Local(l.Name, l.VarType));
                 break;
+            case TupleLet tl:
+            {
+                var loc = Store(tl.Init);
+                var vt = Clr(tl.VarType);
+                for (var k = 0; k < tl.Names.Count; k++)
+                {
+                    _il.Emit(OpCodes.Ldloca, loc);
+                    _il.Emit(OpCodes.Ldfld, vt.GetField("Item" + (k + 1))!);
+                    _il.Emit(OpCodes.Stloc, Local(tl.Names[k], tl.VarType.Args[k]));
+                }
+                break;
+            }
+            case LocalFn:
+                break;
             case Set st:
                 E(st.Value);
                 _il.Emit(OpCodes.Stloc, _locals[st.Name]);
@@ -921,41 +947,11 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
         foreach (var (p, body) in arms)
         {
             var next = _il.DefineLabel();
-            if (p.Literal != null || p.Alternatives != null)
+            Test(p, st, tmp, next);
+            if (p.Guard != null)
             {
-                var hit = _il.DefineLabel();
-                foreach (var alt in p.Alternatives ?? [p])
-                {
-                    if (alt.IsWildcard) { _il.Emit(OpCodes.Br, hit); continue; }
-                    _il.Emit(OpCodes.Ldloc, tmp);
-                    if (alt.Literal != null)
-                    {
-                        ELiteral(alt.Literal, st);
-                        Eq(st);
-                    }
-                    else
-                        _il.Emit(OpCodes.Isinst, CaseType(_cases[alt.Resolved!], st));
-                    _il.Emit(OpCodes.Brtrue, hit);
-                }
-                _il.Emit(OpCodes.Br, next);
-                _il.MarkLabel(hit);
-            }
-            else if (p.Resolved != null)
-            {
-                var info = _cases[p.Resolved];
-                var ct = CaseType(info, st);
-                _il.Emit(OpCodes.Ldloc, tmp);
-                _il.Emit(OpCodes.Isinst, ct);
+                E(p.Guard);
                 _il.Emit(OpCodes.Brfalse, next);
-                var map = Checker.Map(p.Resolved.Owner.TypeParams, st.Args);
-                for (var k = 0; k < p.Binders.Count; k++)
-                {
-                    if (p.Binders[k] == "_") continue;
-                    _il.Emit(OpCodes.Ldloc, tmp);
-                    _il.Emit(OpCodes.Castclass, ct);
-                    _il.Emit(OpCodes.Ldfld, FieldOf(info, ct, k));
-                    _il.Emit(OpCodes.Stloc, Local(p.Binders[k], p.Resolved.Fields[k].Type.Subst(map, new Dictionary<string, Dim>())));
-                }
             }
             body();
             _il.Emit(OpCodes.Br, end);
@@ -963,6 +959,188 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
         }
         Unreachable();
         _il.MarkLabel(end);
+    }
+
+    /// <summary>Branches to <paramref name="fail"/> when the pattern does not match. Binds the names it introduces.</summary>
+    private void Test(Pattern p, TType type, LocalBuilder value, Label fail)
+    {
+        if (p.IsWildcard) return;
+        if (p.Alternatives != null)
+        {
+            var hit = _il.DefineLabel();
+            foreach (var alt in p.Alternatives)
+            {
+                var miss = _il.DefineLabel();
+                Test(alt, type, value, miss);
+                _il.Emit(OpCodes.Br, hit);
+                _il.MarkLabel(miss);
+            }
+            _il.Emit(OpCodes.Br, fail);
+            _il.MarkLabel(hit);
+            return;
+        }
+        if (p.Literal != null)
+        {
+            _il.Emit(OpCodes.Ldloc, value);
+            ELiteral(p.Literal, type);
+            Eq(type);
+            _il.Emit(OpCodes.Brfalse, fail);
+            return;
+        }
+        if (p.Rel != null)
+        {
+            Rel(p.Rel, value, p.RelExpr!, type);
+            _il.Emit(OpCodes.Brfalse, fail);
+            return;
+        }
+        if (p.Resolved != null && p.Resolved.Owner.Kind == TypeKind.Enum)
+        {
+            _il.Emit(OpCodes.Ldloc, value);
+            _il.Emit(OpCodes.Ldc_I4, (int)p.Resolved.EnumValue);
+            _il.Emit(OpCodes.Ceq);
+            _il.Emit(OpCodes.Brfalse, fail);
+            return;
+        }
+        if (p.Resolved != null)
+        {
+            var info = _cases[p.Resolved];
+            var ct = CaseType(info, type);
+            _il.Emit(OpCodes.Ldloc, value);
+            _il.Emit(OpCodes.Isinst, ct);
+            _il.Emit(OpCodes.Brfalse, fail);
+            var map = Checker.Map(p.Resolved.Owner.TypeParams, type.Args);
+            for (var k = 0; k < p.Binders.Count; k++)
+            {
+                if (p.Binders[k] == "_") continue;
+                _il.Emit(OpCodes.Ldloc, value);
+                _il.Emit(OpCodes.Castclass, ct);
+                _il.Emit(OpCodes.Ldfld, FieldOf(info, ct, k));
+                _il.Emit(OpCodes.Stloc, Local(p.Binders[k], p.Resolved.Fields[k].Type.Subst(map, new Dictionary<string, Dim>())));
+            }
+            return;
+        }
+        if (p.Binder != null && p.Items == null && p.TupleItems == null && p.Fields == null)
+        {
+            _il.Emit(OpCodes.Ldloc, value);
+            _il.Emit(OpCodes.Stloc, Local(p.Binder, type));
+            return;
+        }
+        if (p.TupleItems != null)
+        {
+            var vt = Clr(type);
+            for (var k = 0; k < p.TupleItems.Count; k++)
+            {
+                var part = Temp(Clr(type.Args[k]));
+                _il.Emit(OpCodes.Ldloca, value);
+                _il.Emit(OpCodes.Ldfld, vt.GetField("Item" + (k + 1))!);
+                _il.Emit(OpCodes.Stloc, part);
+                Test(p.TupleItems[k], type.Args[k], part, fail);
+            }
+            return;
+        }
+        if (p.Items != null)
+        {
+            _il.Emit(OpCodes.Ldloc, value);
+            _il.Emit(OpCodes.Ldlen);
+            _il.Emit(OpCodes.Conv_I8);
+            _il.Emit(OpCodes.Ldc_I8, (long)p.Items.Count);
+            if (p.Rest == null)
+            {
+                _il.Emit(OpCodes.Ceq);
+                _il.Emit(OpCodes.Brfalse, fail);
+            }
+            else
+            {
+                _il.Emit(OpCodes.Clt);
+                _il.Emit(OpCodes.Brtrue, fail);
+            }
+            var elem = type.Elem!;
+            for (var k = 0; k < p.Items.Count; k++)
+            {
+                var part = Temp(Clr(elem));
+                _il.Emit(OpCodes.Ldloc, value);
+                _il.Emit(OpCodes.Ldc_I4, k);
+                _il.Emit(OpCodes.Ldelem, Clr(elem));
+                _il.Emit(OpCodes.Stloc, part);
+                Test(p.Items[k], elem, part, fail);
+            }
+            if (p.Rest != null)
+            {
+                var rest = Temp(Clr(type));
+                _il.Emit(OpCodes.Ldloc, value);
+                _il.Emit(OpCodes.Ldc_I8, (long)p.Items.Count);
+                _il.Emit(OpCodes.Call, RtGeneric(nameof(Rt.Skip), Clr(elem)));
+                _il.Emit(OpCodes.Stloc, rest);
+                Test(p.Rest, type, rest, fail);
+            }
+            return;
+        }
+        if (p.Fields != null && p.Record != null)
+        {
+            var info = _records[p.Record];
+            var ct = Clr(type);
+            foreach (var (name, pat) in p.Fields)
+            {
+                var field = p.Record.Fields.First(f => f.Name == name);
+                var part = Temp(Clr(field.Type));
+                _il.Emit(OpCodes.Ldloc, value);
+                _il.Emit(OpCodes.Ldfld, FieldOf(info, ct, field.Index));
+                _il.Emit(OpCodes.Stloc, part);
+                Test(pat, field.Type, part, fail);
+            }
+        }
+    }
+
+    /// <summary>Compares the local with the expression and leaves a Bool.</summary>
+    private void Rel(string op, LocalBuilder left, Expr right, TType type)
+    {
+        if (type.Kind == TK.Param && op is "<" or ">" or "<=" or ">=")
+        {
+            var ct = Clr(type);
+            var cmp = typeof(Comparer<>).MakeGenericType(ct);
+            _il.Emit(OpCodes.Call, TypeBuilder.GetMethod(cmp, typeof(Comparer<>).GetProperty("Default")!.GetGetMethod()!));
+            _il.Emit(OpCodes.Ldloc, left);
+            E(right);
+            _il.Emit(OpCodes.Callvirt, TypeBuilder.GetMethod(cmp, typeof(Comparer<>).GetMethod("Compare")!));
+            _il.Emit(OpCodes.Ldc_I4_0);
+            switch (op)
+            {
+                case "<": _il.Emit(OpCodes.Clt); break;
+                case ">": _il.Emit(OpCodes.Cgt); break;
+                case "<=": _il.Emit(OpCodes.Cgt); Not(); break;
+                default: _il.Emit(OpCodes.Clt); Not(); break;
+            }
+            return;
+        }
+        _il.Emit(OpCodes.Ldloc, left);
+        E(right);
+        if (op is "==" or "!=")
+        {
+            Eq(type);
+            if (op == "!=") Not();
+            return;
+        }
+        var isFloat = type.Kind == TK.Float;
+        switch (op)
+        {
+            case "<": _il.Emit(isFloat ? OpCodes.Clt : OpCodes.Clt); break;
+            case ">": _il.Emit(OpCodes.Cgt); break;
+            case "<=": _il.Emit(isFloat ? OpCodes.Cgt_Un : OpCodes.Cgt); Not(); break;
+            default: _il.Emit(isFloat ? OpCodes.Clt_Un : OpCodes.Clt); Not(); break;
+        }
+    }
+
+    private void ESpread(ArrayLit a)
+    {
+        var et = Clr(a.Type.Elem!);
+        _il.Emit(OpCodes.Ldc_I4_0);
+        _il.Emit(OpCodes.Newarr, et);
+        for (var k = 0; k < a.Elems.Count; k++)
+        {
+            E(a.Elems[k]);
+            var spread = k < a.Spread.Count && a.Spread[k];
+            _il.Emit(OpCodes.Call, RtGeneric(spread ? nameof(Rt.Concat) : nameof(Rt.Append), et));
+        }
     }
 
     // ---------- expressions ----------
@@ -1047,10 +1225,54 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
             }
             case Index ix:
                 E(ix.Array);
-                E(ix.At);
+                if (ix.FromEnd)
+                {
+                    _il.Emit(OpCodes.Dup);
+                    _il.Emit(OpCodes.Ldlen);
+                    _il.Emit(OpCodes.Conv_I8);
+                    E(ix.At);
+                    _il.Emit(OpCodes.Sub);
+                }
+                else E(ix.At);
                 _il.Emit(OpCodes.Conv_Ovf_I);
                 _il.Emit(OpCodes.Ldelem, Clr(ix.Type));
                 break;
+            case Slice sl:
+            {
+                var arr = Store(sl.Array);
+                _il.Emit(OpCodes.Ldloc, arr);
+                if (sl.Start == null) _il.Emit(OpCodes.Ldc_I8, 0L);
+                else E(sl.Start);
+                if (sl.End == null)
+                {
+                    _il.Emit(OpCodes.Ldloc, arr);
+                    _il.Emit(OpCodes.Ldlen);
+                    _il.Emit(OpCodes.Conv_I8);
+                }
+                else E(sl.End);
+                _il.Emit(OpCodes.Call, RtGeneric(nameof(Rt.Slice), Clr(sl.Type.Elem!)));
+                break;
+            }
+            case TupleLit tl:
+            {
+                foreach (var el in tl.Elems) E(el);
+                var types = tl.Elems.Select(e => Clr(e.Type)).ToArray();
+                _il.Emit(OpCodes.Newobj, ValueTupleOf(types).GetConstructor(types)!);
+                break;
+            }
+            case Query q:
+                E(q.Desugared!);
+                break;
+            case FieldAccess fa when fa.EnumCase != null:
+                _il.Emit(OpCodes.Ldc_I4, (int)fa.EnumCase.EnumValue);
+                break;
+            case FieldAccess fa when fa.Target.Type.Kind == TK.Tuple:
+            {
+                var loc = Store(fa.Target);
+                _il.Emit(OpCodes.Ldloca, loc);
+                _il.Emit(OpCodes.Ldfld, Clr(fa.Target.Type).GetField("Item" + (int.Parse(fa.Field, System.Globalization.CultureInfo.InvariantCulture) + 1))!);
+                break;
+            }
             case FieldAccess fa:
             {
                 var tt = fa.Target.Type;
@@ -1059,6 +1281,9 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
                 _il.Emit(OpCodes.Ldfld, FieldOf(info, Clr(tt), fa.Resolved!.Index));
                 break;
             }
+            case ArrayLit a when a.Spread.Any(s => s):
+                ESpread(a);
+                break;
             case ArrayLit a:
             {
                 var et = Clr(a.Type.Elem!);
@@ -1208,6 +1433,21 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
     {
         switch (t.Kind)
         {
+            case TK.Named when t.Decl?.Kind == TypeKind.Enum:
+                _il.Emit(OpCodes.Ceq);
+                return;
+            case TK.Tuple:
+            {
+                var ct = Clr(t);
+                var right = Temp(ct);
+                var left = Temp(ct);
+                _il.Emit(OpCodes.Stloc, right);
+                _il.Emit(OpCodes.Stloc, left);
+                _il.Emit(OpCodes.Ldloca, left);
+                _il.Emit(OpCodes.Ldloc, right);
+                _il.Emit(OpCodes.Call, ct.GetMethod(nameof(Equals), [ct])!);
+                return;
+            }
             case TK.String:
                 _il.Emit(OpCodes.Call, RtMethod(nameof(Rt.StrEq), typeof(string), typeof(string)));
                 return;
@@ -1271,6 +1511,28 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
         if (lt.Kind == TK.String)
         {
             _il.Emit(OpCodes.Call, typeof(string).GetMethod(nameof(string.Concat), [typeof(string), typeof(string)])!);
+            return;
+        }
+        if (lt.Kind == TK.Param && b.Op is "<" or ">" or "<=" or ">=")
+        {
+            var ct = Clr(lt);
+            var right = Temp(ct);
+            var left = Temp(ct);
+            _il.Emit(OpCodes.Stloc, right);
+            _il.Emit(OpCodes.Stloc, left);
+            var cmp = typeof(Comparer<>).MakeGenericType(ct);
+            _il.Emit(OpCodes.Call, TypeBuilder.GetMethod(cmp, typeof(Comparer<>).GetProperty("Default")!.GetGetMethod()!));
+            _il.Emit(OpCodes.Ldloc, left);
+            _il.Emit(OpCodes.Ldloc, right);
+            _il.Emit(OpCodes.Callvirt, TypeBuilder.GetMethod(cmp, typeof(Comparer<>).GetMethod("Compare")!));
+            _il.Emit(OpCodes.Ldc_I4_0);
+            switch (b.Op)
+            {
+                case "<": _il.Emit(OpCodes.Clt); break;
+                case ">": _il.Emit(OpCodes.Cgt); break;
+                case "<=": _il.Emit(OpCodes.Cgt); Not(); break;
+                default: _il.Emit(OpCodes.Clt); Not(); break;
+            }
             return;
         }
         if (lt.Kind is TK.Decimal or TK.Date)
@@ -1357,6 +1619,15 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
         }
         if (c.Target != null)
         {
+            if (c.Target.IsAbstract && c.Args[0].Type.Kind == TK.Param)
+            {
+                E(c.Args[0]);
+                _il.Emit(OpCodes.Castclass, _types[c.Target.Owner!]);
+                for (var i = 1; i < c.Args.Count; i++) E(c.Args[i]);
+                _il.Emit(OpCodes.Callvirt, _abstracts[c.Target]);
+                if (c.Awaited) Await(c.Type);
+                return;
+            }
             foreach (var a in c.Args) E(a);
             if (c.Target.IsAbstract) _il.Emit(OpCodes.Callvirt, _abstracts[c.Target]);
             else _il.Emit(OpCodes.Call, Callee(_impls[c.Target], c.Target.TypeParams.Select(p => Clr(c.TypeArgs[p]))));

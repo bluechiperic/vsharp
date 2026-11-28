@@ -80,6 +80,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
     public void Check()
     {
         Register();
+        ResolveEnums();
         foreach (var t in module.Types.Where(t => t.Kind == TypeKind.Refinement))
         {
             var r = Resolve(t.Base!, t.TypeParams.ToHashSet(), new HashSet<string>(), t.NameSpan, allowRefine: false);
@@ -93,8 +94,11 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         }
         ResolveExceptions();
         _fieldsResolved = true;
-        foreach (var (t, span) in _pendingKeys) CheckKey(t, span);
+        foreach (var (t, span, owner) in _pendingKeys) { _keyOwner = owner; CheckKey(t, span); }
+        _keyOwner = null;
         ResolveInterfaces();
+        foreach (var t in module.Types.Where(t => t.Constraints.Count > 0))
+            BindConstraints(t.Constraints, t.TypeParams.ToHashSet(), null);
         foreach (var c in module.Consts) c.Type = Resolve(c.Type, new HashSet<string>(), new HashSet<string>(), c.NameSpan);
         foreach (var f in module.Fns.Where(f => f.Kind != FnKind.Grad)) ResolveSignature(f);
         CheckImplementations();
@@ -102,7 +106,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         foreach (var t in module.Types.Where(t => t.Kind == TypeKind.Refinement)) CheckRefinement(t);
         foreach (var t in module.Types.Where(t => t.Invariants.Count > 0)) CheckInvariants(t);
         CheckConsts();
-        foreach (var f in module.Fns.Where(f => f.Kind != FnKind.Grad)) CheckFn(f);
+        foreach (var f in module.Fns.Where(f => f.Kind != FnKind.Grad).ToList()) CheckFn(f);
         if (!diags.HasErrors)
             foreach (var g in grads)
                 if (new Grad(diags).Body(g, _fns[g.GradOf!]))
@@ -329,6 +333,38 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         }
     }
 
+    /// <summary>An enum is a closed set of named integers, taken from a .NET enum so an extern can use the real type.</summary>
+    private void ResolveEnums()
+    {
+        foreach (var t in module.Types.Where(t => t.Kind == TypeKind.Enum))
+        {
+            var clr = t.EnumFrom == null ? null : FindClrType(t.EnumFrom);
+            if (clr == null || !clr.IsEnum)
+            {
+                diags.Error("TN2017", t.NameSpan, $"'{t.EnumFrom}' is not a .NET enum", "Write the full name, such as \"System.DayOfWeek\".");
+                continue;
+            }
+            if (Enum.GetUnderlyingType(clr) != typeof(int))
+            {
+                diags.Error("TN2017", t.NameSpan, $"'{t.EnumFrom}' must be an enum of 32-bit integers");
+                continue;
+            }
+            t.EnumClr = clr;
+            var i = 0;
+            foreach (var member in Enum.GetNames(clr))
+            {
+                var c = new CaseDecl
+                {
+                    Name = t.Name + "." + member, Span = t.NameSpan, Owner = t, Index = i,
+                    EnumValue = Convert.ToInt64(Enum.Parse(clr, member)),
+                };
+                t.Cases.Add(c);
+                _cases[c.Name] = c;
+                i++;
+            }
+        }
+    }
+
     private static Type? FindClrType(string name)
     {
         Assembly[] candidates =
@@ -386,7 +422,9 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
 
     private TType ResolveField(FieldDecl f, TypeDecl t)
     {
+        _keyOwner = t;
         var r = Resolve(f.Type, t.TypeParams.ToHashSet(), new HashSet<string>(), f.Span, allowRefine: true);
+        _keyOwner = null;
         if (r.Kind == TK.Unit) diags.Error("TN2002", f.Span, "a field cannot have type Unit");
         if (r.Kind == TK.Tensor && r.Dims.Any(d => d.Names().Any()))
             diags.Error("TN2009", f.Span, "tensor fields of a type must have literal dimensions");
@@ -394,16 +432,48 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
     }
 
     private bool _fieldsResolved;
-    private readonly List<(TType, Span)> _pendingKeys = [];
+    private readonly List<(TType Type, Span Span, TypeDecl? Owner)> _pendingKeys = [];
+    private TypeDecl? _keyOwner;
+    private readonly List<Dictionary<string, FnDecl>> _localFns = [];
 
     /// <summary>Map keys and set elements need run-time equality that agrees with the logic.</summary>
     private void CheckKey(TType t, Span at)
     {
-        if (!_fieldsResolved) { _pendingKeys.Add((t, at)); return; }
+        if (!_fieldsResolved) { _pendingKeys.Add((t, at, _keyOwner)); return; }
+        if (t.Kind == TK.Tuple) { foreach (var a in t.Args) CheckKey(a, at); return; }
+        if (t.Kind == TK.Param)
+        {
+            if (!Constrained(t.Name!, "equatable"))
+                diags.Error("TN2002", at, $"type parameter '{t.Name}' needs 'where {t.Name}: equatable' to be a map key or set element");
+            return;
+        }
         if (!t.IsEquatable)
             diags.Error("TN2002", at, $"{t} cannot be a map key or set element",
                 "Keys and set elements must be Int, Int32, Bool, String, Date, Decimal, or records and unions of those (no Float, arrays, maps or sets).");
     }
+
+    /// <summary>True when the function or type being checked constrains this type parameter.</summary>
+    private bool Constrained(string param, string constraint) =>
+        _cur != null && _cur.Constraints.Any(c => c.Param == param && c.Constraint == constraint)
+        || _keyOwner != null && _keyOwner.Constraints.Any(c => c.Param == param && c.Constraint == constraint);
+
+    /// <summary>Equality that executable code may use. A type parameter needs 'where T: equatable'.</summary>
+    private bool Equatable(TType t) => t.Kind switch
+    {
+        TK.Error => true,
+        TK.Param => Constrained(t.Name!, "equatable"),
+        TK.Tuple => t.Args.All(Equatable),
+        _ => t.IsEquatable && t.Kind != TK.Param,
+    };
+
+    /// <summary>A key that sort_by, min_by and max_by accept, plus a type parameter constrained 'ordered'. Float is excluded.</summary>
+    private bool Ordered(TType t) => t.Kind switch
+    {
+        TK.Int or TK.Int32 or TK.Decimal or TK.Date or TK.String => true,
+        TK.Param => Constrained(t.Name!, "ordered"),
+        TK.Error => true,
+        _ => false,
+    };
 
     public TType Resolve(TType t, IReadOnlySet<string> typeParams, IReadOnlySet<string> dimParams, Span at, bool allowRefine = true)
     {
@@ -476,6 +546,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         {
             case TK.Array or TK.Set: Walk(t.Elem!, typeName, dim); break;
             case TK.Map: Walk(t.Key, typeName, dim); Walk(t.Value, typeName, dim); break;
+            case TK.Tuple: foreach (var a in t.Args) Walk(a, typeName, dim); break;
             case TK.Tensor: foreach (var d in t.Dims) dim(d); break;
             case TK.Named:
                 if (t.Args.Count == 0) typeName(t.Name!);
@@ -532,6 +603,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         if (f.Kind == FnKind.Lemma && f.Effects.Count > 0) diags.Error("TN2006", f.NameSpan, "a lemma cannot have effects");
         if (f.Name == "main" && (f.Kind != FnKind.Fn || f.Params.Count > 0 || f.Ret.Kind != TK.Unit || f.Generics.Count > 0))
             diags.Error("TN2013", f.NameSpan, "'main' must be an ordinary function with no parameters that returns Unit");
+        BindConstraints(f.Constraints, f.TypeParams.ToHashSet(), f.ConstraintIfaces);
         if (f.Kind == FnKind.Extern) ResolveExtern(f);
         foreach (var t in f.Throws)
         {
@@ -541,6 +613,31 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         }
         if (f.IsGhost && f.Throws.Count > 0)
             diags.Error("TN2030", f.Throws[0].Span, $"a {(f.Kind == FnKind.Spec ? "spec function" : "lemma")} cannot throw", "Specifications denote values; they have no exceptional outcome.");
+    }
+
+    private void BindConstraints(List<(string Param, string Constraint, Span Span)> cs, HashSet<string> typeParams, Dictionary<string, TypeDecl>? ifaces)
+    {
+        var seenIface = new HashSet<string>();
+        foreach (var (param, constraint, span) in cs)
+        {
+            if (!typeParams.Contains(param))
+            {
+                diags.Error("TN2001", span, $"'{param}' is not a type parameter of this declaration");
+                continue;
+            }
+            if (constraint is "equatable" or "ordered") continue;
+            if (!_types.TryGetValue(constraint, out var i) || i.Kind != TypeKind.Interface)
+            {
+                diags.Error("TN2002", span, $"'{constraint}' is not a constraint", "Use equatable, ordered, or the name of an interface.");
+                continue;
+            }
+            if (!seenIface.Add(param))
+            {
+                diags.Error("TN2013", span, $"'{param}' already has an interface constraint");
+                continue;
+            }
+            ifaces?.Add(param, i);
+        }
     }
 
     private static Type? ExternClr(TType t) => t.Kind switch
@@ -558,6 +655,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
             TK.Int => typeof(long[]), TK.Int32 => typeof(int[]), TK.Float => typeof(double[]), TK.Bool => typeof(bool[]),
             TK.String => typeof(string[]), TK.Decimal => typeof(decimal[]), _ => null,
         },
+        TK.Named when t.Decl?.Kind == TypeKind.Enum => t.Decl.EnumClr,
         _ => null,
     };
 
@@ -568,7 +666,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         if (f.IsAsync && ret != null) ret = ret == typeof(void) ? typeof(Task) : typeof(Task<>).MakeGenericType(ret);
         if (types.Any(t => t == null) || ret == null)
         {
-            diags.Error("TN2017", f.NameSpan, "extern functions may only use Int, Int32, Float, Bool, String, Decimal, Date, Unit and arrays of those");
+            diags.Error("TN2017", f.NameSpan, "extern functions may only use Int, Int32, Float, Bool, String, Decimal, Date, Unit, arrays of those, and enums");
             return;
         }
         var target = f.ExternTarget!;
@@ -629,6 +727,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
     {
         _cur = f;
         ResetScopes();
+        _localFns.Add([]);
         _callSink = f.Calls;
         foreach (var d in f.DimParams) Declare(d, TType.Int, false, false, VarKind.Dim, f.NameSpan);
         foreach (var p in f.Params) Declare(p.Name, p.Type, false, f.IsGhost, VarKind.Param, p.Span);
@@ -663,8 +762,254 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
             case FnKind.Fn or FnKind.Grad:
                 CheckBlock(f.Body, newScope: false);
                 if (f.Ret.Kind != TK.Unit && !AlwaysReturns(f.Body))
-                    diags.Error("TN2010", f.EndSpan, $"function '{f.Name}' can reach its end without returning a {f.Ret}",
+                    diags.Error("TN2010", f.EndSpan, $"function '{f.SourceName ?? f.Name}' can reach its end without returning a {f.Ret}",
                         "Add a 'return' on every path.");
+                break;
+        }
+        _localFns.RemoveAt(_localFns.Count - 1);
+    }
+
+    /// <summary>
+    /// A local function is checked as its own function. Names it reads from the enclosing function become extra
+    /// parameters, so the proof sees values. A 'var' has no single value, so capturing one is rejected.
+    /// </summary>
+    private void CheckLocalFn(FnDecl fn)
+    {
+        if (_ghost || _inSpec)
+        {
+            diags.Error("TN2013", fn.NameSpan, "a local function is not allowed in ghost code");
+            return;
+        }
+        if (fn.Kind != FnKind.Fn || fn.IsAsync)
+        {
+            diags.Error("TN2013", fn.NameSpan, "a local function is an ordinary 'fn'", "spec, lemma, extern and async functions stay at module level.");
+            return;
+        }
+        var shortName = fn.Name;
+        if (Builtins.Contains(shortName) || _localFns.Any(d => d.ContainsKey(shortName)) || _fns.ContainsKey(shortName))
+        {
+            diags.Error("TN2004", fn.NameSpan, $"the name '{shortName}' is already used");
+            return;
+        }
+        fn.SourceName = shortName;
+        fn.Name = _cur.Name + "$" + shortName;
+        fn.WrittenArity = fn.Params.Count;
+
+        var mentioned = new HashSet<string>();
+        foreach (var p in fn.Params) Walk(p.Type, n => { mentioned.Add(n); }, _ => { });
+        Walk(fn.Ret, n => { mentioned.Add(n); }, _ => { });
+        foreach (var g in _cur.TypeParams)
+            if (mentioned.Contains(g) && !fn.Generics.Contains(g)) fn.Generics.Add(g);
+
+        var bound = new HashSet<string>(fn.Params.Select(p => p.Name)) { shortName };
+        var free = new HashSet<string>();
+        foreach (var s in fn.Body) FreeStmt(s, bound, free);
+        foreach (var e in fn.Requires.Concat(fn.Ensures).Concat(fn.Decreases)) FreeExpr(e, bound, free);
+        var capturedVar = false;
+        foreach (var name in free.OrderBy(n => n, StringComparer.Ordinal))
+        {
+            var v = Lookup(name);
+            if (v == null || v.Kind is not (VarKind.Local or VarKind.Param)) continue;
+            if (v.Mutable)
+            {
+                capturedVar = true;
+                diags.Error("TN2013", fn.NameSpan, $"local function '{shortName}' captures 'var {name}'",
+                    "Capture a 'let' or a parameter. A 'var' can change, so the proof cannot treat it as a value.");
+                continue;
+            }
+            fn.Captures.Add(new Param(name, v.Type, fn.NameSpan));
+        }
+        if (capturedVar)
+        {
+            _localFns[^1][shortName] = fn;
+            module.Fns.Add(fn);
+            return;
+        }
+        fn.Params.AddRange(fn.Captures);
+
+        _localFns[^1][shortName] = fn;
+        module.Fns.Add(fn);
+
+        var savedCur = _cur;
+        var savedSink = _callSink;
+        var savedScopes = _scopes.ToList();
+        var savedUsed = new HashSet<string>(_used);
+        var savedGhost = _ghost;
+        var savedSpec = _inSpec;
+        var savedAllow = _allowResult;
+        ResolveSignature(fn);
+        foreach (var cap in fn.Captures)
+            foreach (var tp in TypeParamNames(cap.Type))
+                if (!fn.TypeParams.Contains(tp)) fn.TypeParams.Add(tp);
+        CheckFn(fn);
+        _cur = savedCur;
+        _callSink = savedSink;
+        _scopes.Clear();
+        foreach (var sc in savedScopes) _scopes.Add(sc);
+        _used.Clear();
+        foreach (var n in savedUsed) _used.Add(n);
+        _ghost = savedGhost;
+        _inSpec = savedSpec;
+        _allowResult = savedAllow;
+    }
+
+    private static IEnumerable<string> TypeParamNames(TType t)
+    {
+        if (t.Kind == TK.Param) yield return t.Name!;
+        if (t.Elem != null) foreach (var n in TypeParamNames(t.Elem)) yield return n;
+        foreach (var a in t.Args) foreach (var n in TypeParamNames(a)) yield return n;
+    }
+
+    private FnDecl? FindLocal(string name)
+    {
+        for (var i = _localFns.Count - 1; i >= 0; i--)
+            if (_localFns[i].TryGetValue(name, out var f)) return f;
+        return null;
+    }
+
+    private static void FreeStmt(Stmt s, HashSet<string> bound, HashSet<string> free)
+    {
+        switch (s)
+        {
+            case Let l:
+                FreeExpr(l.Init, bound, free);
+                bound.Add(l.Name);
+                break;
+            case TupleLet tl:
+                FreeExpr(tl.Init, bound, free);
+                foreach (var n in tl.Names) bound.Add(n);
+                break;
+            case Set st: FreeExpr(st.Value, bound, free); break;
+            case Return r: FreeExpr(r.Value, bound, free); break;
+            case Assert a: FreeExpr(a.Cond, bound, free); break;
+            case Print p: FreeExpr(p.Value, bound, free); break;
+            case Do d: FreeExpr(d.Call, bound, free); break;
+            case If i:
+                FreeExpr(i.Cond, bound, free);
+                FreeBlock(i.Then, bound, free);
+                if (i.Else != null) FreeBlock(i.Else, bound, free);
+                break;
+            case While w:
+                FreeExpr(w.Cond, bound, free);
+                foreach (var e in w.Invariants.Concat(w.Decreases)) FreeExpr(e, bound, free);
+                FreeBlock(w.Body, bound, free);
+                break;
+            case For fr:
+                if (fr.Lo != null) FreeExpr(fr.Lo, bound, free);
+                if (fr.Hi != null) FreeExpr(fr.Hi, bound, free);
+                if (fr.Source != null) FreeExpr(fr.Source, bound, free);
+                var loop = new HashSet<string>(bound) { fr.IndexName };
+                if (fr.Elem != null) loop.Add(fr.Elem);
+                foreach (var e in fr.Invariants) FreeExpr(e, loop, free);
+                var body = new HashSet<string>(loop);
+                foreach (var st in fr.Body) FreeStmt(st, body, free);
+                break;
+            case MatchStmt m:
+                FreeExpr(m.Scrutinee, bound, free);
+                foreach (var (p, arm) in m.Arms)
+                {
+                    var b = new HashSet<string>(bound);
+                    PatternNames(p, b);
+                    if (p.Guard != null) FreeExpr(p.Guard, b, free);
+                    var armBound = new HashSet<string>(b);
+                    foreach (var st in arm) FreeStmt(st, armBound, free);
+                }
+                break;
+            case Try t:
+                FreeBlock(t.Body, bound, free);
+                foreach (var c in t.Catches)
+                {
+                    var b = new HashSet<string>(bound);
+                    foreach (var n in c.Binders) if (n != "_") b.Add(n);
+                    var arm = new HashSet<string>(b);
+                    foreach (var st in c.Body) FreeStmt(st, arm, free);
+                }
+                break;
+            case LocalFn lf:
+                var inner = new HashSet<string>(bound);
+                foreach (var p in lf.Fn.Params) inner.Add(p.Name);
+                inner.Add(lf.Fn.SourceName ?? lf.Fn.Name);
+                foreach (var e in lf.Fn.Requires.Concat(lf.Fn.Ensures).Concat(lf.Fn.Decreases)) FreeExpr(e, inner, free);
+                var nest = new HashSet<string>(inner);
+                foreach (var st in lf.Fn.Body) FreeStmt(st, nest, free);
+                break;
+        }
+    }
+
+    private static void FreeBlock(List<Stmt> stmts, HashSet<string> bound, HashSet<string> free)
+    {
+        var b = new HashSet<string>(bound);
+        foreach (var s in stmts) FreeStmt(s, b, free);
+    }
+
+    private static void PatternNames(Pattern p, HashSet<string> bound)
+    {
+        if (p.Alternatives != null) return;
+        foreach (var n in p.Binders) if (n != "_") bound.Add(n);
+        if (p.Binder != null) bound.Add(p.Binder);
+        if (p.Case != null && p.Fields == null && p.Binders.Count == 0 && p.Literal == null) bound.Add(p.Case);
+        if (p.Items != null) foreach (var i in p.Items) PatternNames(i, bound);
+        if (p.Rest != null) PatternNames(p.Rest, bound);
+        if (p.TupleItems != null) foreach (var i in p.TupleItems) PatternNames(i, bound);
+        if (p.Fields != null) foreach (var (_, pat) in p.Fields) PatternNames(pat, bound);
+    }
+
+    private static void FreeExpr(Expr e, HashSet<string> bound, HashSet<string> free)
+    {
+        switch (e)
+        {
+            case Var v: if (!bound.Contains(v.Name)) free.Add(v.Name); break;
+            case Unary u: FreeExpr(u.Operand, bound, free); break;
+            case Binary b: FreeExpr(b.Left, bound, free); FreeExpr(b.Right, bound, free); break;
+            case Call c: foreach (var a in c.Args) FreeExpr(a, bound, free); break;
+            case Index i: FreeExpr(i.Array, bound, free); FreeExpr(i.At, bound, free); break;
+            case Slice s:
+                FreeExpr(s.Array, bound, free);
+                if (s.Start != null) FreeExpr(s.Start, bound, free);
+                if (s.End != null) FreeExpr(s.End, bound, free);
+                break;
+            case FieldAccess f: FreeExpr(f.Target, bound, free); break;
+            case ArrayLit a: foreach (var x in a.Elems) FreeExpr(x, bound, free); break;
+            case TupleLit t: foreach (var x in t.Elems) FreeExpr(x, bound, free); break;
+            case IfExpr i: FreeExpr(i.Cond, bound, free); FreeExpr(i.Then, bound, free); FreeExpr(i.Else, bound, free); break;
+            case Lambda l:
+                var lamBound = new HashSet<string>(bound);
+                foreach (var p in l.Params) lamBound.Add(p);
+                FreeExpr(l.Body, lamBound, free);
+                break;
+            case Query q:
+                var srcBound = bound;
+                foreach (var (name, src) in q.Gens)
+                {
+                    FreeExpr(src, srcBound, free);
+                    srcBound = new HashSet<string>(srcBound) { name };
+                }
+                foreach (var w in q.Wheres) FreeExpr(w, srcBound, free);
+                if (q.Order != null) FreeExpr(q.Order, srcBound, free);
+                if (q.Select != null) FreeExpr(q.Select, srcBound, free);
+                if (q.GroupKey != null) FreeExpr(q.GroupKey, srcBound, free);
+                break;
+            case MatchExpr m:
+                FreeExpr(m.Scrutinee, bound, free);
+                foreach (var (p, body) in m.Arms)
+                {
+                    var mb = new HashSet<string>(bound);
+                    PatternNames(p, mb);
+                    if (p.Guard != null) FreeExpr(p.Guard, mb, free);
+                    FreeExpr(body, mb, free);
+                }
+                break;
+            case Quant q:
+                if (q.Lo != null) FreeExpr(q.Lo, bound, free);
+                if (q.Hi != null) FreeExpr(q.Hi, bound, free);
+                if (q.Source != null) FreeExpr(q.Source, bound, free);
+                var qb = new HashSet<string>(bound);
+                foreach (var (n, _) in q.Binders) qb.Add(n);
+                FreeExpr(q.Body, qb, free);
+                break;
+            case WithExpr w:
+                FreeExpr(w.Target, bound, free);
+                foreach (var (_, v) in w.Updates) FreeExpr(v, bound, free);
                 break;
         }
     }
@@ -786,6 +1131,22 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         s.Ghost |= _ghost;
         switch (s)
         {
+            case TupleLet tl:
+            {
+                var t = C(tl.Init);
+                tl.VarType = t;
+                if (t.Kind != TK.Tuple || t.Args.Count != tl.Names.Count)
+                {
+                    if (!t.IsError) diags.Error("TN2002", tl.Span, $"let ({string.Join(", ", tl.Names)}) needs a tuple of {tl.Names.Count} components but found {t}");
+                    foreach (var n in tl.Names) Declare(n, TType.Error, false, _ghost, VarKind.Local, tl.Span);
+                    break;
+                }
+                for (var k = 0; k < tl.Names.Count; k++) Declare(tl.Names[k], t.Args[k], false, _ghost, VarKind.Local, tl.Span);
+                break;
+            }
+            case LocalFn lf:
+                CheckLocalFn(lf.Fn);
+                break;
             case Let l:
             {
                 var ghost = _ghost || l.Ghost;
@@ -983,9 +1344,16 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
             CheckLiteralPatterns(scrutinee, patterns, span);
             return;
         }
-        if (scrutinee.Kind != TK.Named || scrutinee.Decl!.Kind != TypeKind.Union)
+        if (scrutinee.Kind == TK.Tuple) { CheckTuplePatterns(scrutinee, patterns, span); return; }
+        if (scrutinee.Kind == TK.Array) { CheckArrayPatterns(scrutinee, patterns, span); return; }
+        if (scrutinee.Kind == TK.Named && scrutinee.Decl!.Kind == TypeKind.Record && !scrutinee.Decl.IsClass)
         {
-            diags.Error("TN2016", span, $"'match' needs a union value or an Int, Int32, Bool, String or Decimal value, but found {scrutinee}");
+            CheckRecordPatterns(scrutinee, patterns, span);
+            return;
+        }
+        if (scrutinee.Kind != TK.Named || scrutinee.Decl!.Kind is not (TypeKind.Union or TypeKind.Enum))
+        {
+            diags.Error("TN2016", span, $"'match' needs a union, enum, record, tuple, array, or an Int, Int32, Bool, String or Decimal value, but found {scrutinee}");
             return;
         }
         var union = scrutinee.Decl;
@@ -993,9 +1361,9 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         var wildcard = false;
         void Case(Pattern p, bool alternative)
         {
-            if (p.Literal != null || p.Alternatives != null || p.Case == null)
+            if (p.Literal != null || p.Rel != null || p.Items != null || p.TupleItems != null || p.Fields != null || p.Alternatives != null || p.Case == null)
             {
-                diags.Error("TN2016", p.Span, alternative ? "alternatives in a union 'match' must be case names" : "a union 'match' needs case patterns");
+                diags.Error("TN2016", p.Span, alternative ? "alternatives in a union 'match' must be case names" : $"a {(union.Kind == TypeKind.Enum ? "enum" : "union")} 'match' needs case patterns");
                 return;
             }
             if (!_cases.TryGetValue(p.Case, out var c) || c.Owner != union)
@@ -1006,6 +1374,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
             }
             p.Resolved = c;
             if (!seen.Add(c.Name)) diags.Error("TN2016", p.Span, $"case '{c.Name}' is matched twice");
+            else if (p.Guard != null) seen.Remove(c.Name);
             if (alternative)
             {
                 if (p.Binders.Any(b => b != "_"))
@@ -1018,8 +1387,12 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         foreach (var p in patterns)
         {
             if (wildcard) diags.Error("TN2016", p.Span, "this arm is unreachable: an earlier '_' arm matches everything");
-            if (p.IsWildcard) { wildcard = true; continue; }
-            if (p.Alternatives != null) foreach (var a in p.Alternatives) Case(a, alternative: true);
+            if (p.IsWildcard || IsBinder(p)) { NoteBinder(p); wildcard = p.Guard == null; continue; }
+            if (p.Alternatives != null)
+            {
+                foreach (var a in p.Alternatives) Case(a, alternative: true);
+                if (p.Guard != null) foreach (var a in p.Alternatives) if (a.Resolved != null) seen.Remove(a.Resolved.Name);
+            }
             else Case(p, alternative: false);
         }
         var missing = union.Cases.Where(c => !seen.Contains(c.Name)).Select(c => c.Name).ToList();
@@ -1033,6 +1406,16 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         var wildcard = false;
         void Literal(Pattern p)
         {
+            if (p.Rel != null)
+            {
+                if (!scrutinee.IsOrdered) diags.Error("TN2016", p.Span, $"'{p.Rel}' matches an ordered value, not {scrutinee}");
+                var savedRel = _inSpec;
+                _inSpec = true;
+                Expect(p.RelExpr!, scrutinee.Base);
+                _inSpec = savedRel;
+                return;
+            }
+            if (IsBinder(p)) { NoteBinder(p); return; }
             if (p.Literal == null)
             {
                 diags.Error("TN2016", p.Span, $"a 'match' on {scrutinee} needs literal patterns or '_'",
@@ -1049,7 +1432,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         foreach (var p in patterns)
         {
             if (wildcard) diags.Error("TN2016", p.Span, "this arm is unreachable: an earlier '_' arm matches everything");
-            if (p.IsWildcard) { wildcard = true; continue; }
+            if (p.IsWildcard || IsBinder(p) && p.Guard == null && p.Rel == null) { NoteBinder(p); wildcard = true; continue; }
             if (p.Alternatives != null) foreach (var a in p.Alternatives) Literal(a);
             else Literal(p);
         }
@@ -1070,20 +1453,167 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         _ => null,
     };
 
+    private bool IsBinder(Pattern p) => p.Case != null && p.Binders.Count == 0 && p.Fields == null && p.Literal == null
+        && p.Rel == null && p.Items == null && p.TupleItems == null && p.Alternatives == null
+        && !_cases.ContainsKey(p.Case) && !_types.ContainsKey(p.Case);
+
+    private static void NoteBinder(Pattern p)
+    {
+        if (p.Case != null && p.Binder == null && p.Binders.Count == 0 && p.Fields == null && p.Literal == null && p.Rel == null && p.Items == null && p.TupleItems == null)
+            p.Binder = p.Case;
+    }
+
+    private void CheckTuplePatterns(TType scrutinee, List<Pattern> patterns, Span span)
+    {
+        var covered = false;
+        foreach (var p in patterns)
+        {
+            if (covered) diags.Error("TN2016", p.Span, "this arm is unreachable: an earlier arm matches every tuple");
+            if (p.IsWildcard || IsBinder(p)) { NoteBinder(p); covered = p.Guard == null; continue; }
+            if (p.TupleItems == null || p.TupleItems.Count != scrutinee.Args.Count)
+            {
+                diags.Error("TN2016", p.Span, $"a tuple pattern needs {scrutinee.Args.Count} components");
+                continue;
+            }
+            for (var k = 0; k < p.TupleItems.Count; k++) CheckNested(p.TupleItems[k], scrutinee.Args[k]);
+            covered = p.Guard == null && p.TupleItems.Zip(scrutinee.Args).All(x => Irrefutable(x.First));
+        }
+        if (!covered) diags.Error("TN2016", span, "'match' on a tuple is not exhaustive", "Add a '_' arm, or a tuple pattern whose parts always match.");
+    }
+
+    private void CheckArrayPatterns(TType scrutinee, List<Pattern> patterns, Span span)
+    {
+        var covered = false;
+        foreach (var p in patterns)
+        {
+            if (covered) diags.Error("TN2016", p.Span, "this arm is unreachable: an earlier arm matches every array");
+            if (p.IsWildcard || IsBinder(p)) { NoteBinder(p); covered = p.Guard == null; continue; }
+            if (p.Items == null)
+            {
+                diags.Error("TN2016", p.Span, "an array 'match' needs an array pattern or '_'");
+                continue;
+            }
+            foreach (var item in p.Items) CheckNested(item, scrutinee.Elem!);
+            if (p.Rest != null) CheckNested(p.Rest, scrutinee);
+            covered = p.Guard == null && p.Items.Count == 0 && p.Rest != null && Irrefutable(p.Rest);
+        }
+        if (!covered) diags.Error("TN2016", span, "'match' on an array is not exhaustive", "Add a '_' arm, or '[..rest]' which matches any length.");
+    }
+
+    private void CheckRecordPatterns(TType scrutinee, List<Pattern> patterns, Span span)
+    {
+        var rec = scrutinee.Decl!;
+        var covered = false;
+        foreach (var p in patterns)
+        {
+            if (covered) diags.Error("TN2016", p.Span, "this arm is unreachable: an earlier arm matches every value");
+            if (p.IsWildcard || IsBinder(p)) { NoteBinder(p); covered = p.Guard == null; continue; }
+            if (p.Fields == null || p.Case != rec.Name)
+            {
+                diags.Error("TN2016", p.Span, $"a record pattern is {rec.Name}(field: pattern, ...) or '_'");
+                continue;
+            }
+            p.Record = rec;
+            var names = p.Fields.Select(f => f.Name).ToList();
+            if (names.Distinct().Count() != names.Count) diags.Error("TN2016", p.Span, "a field is named twice in this pattern");
+            foreach (var field in rec.Fields)
+            {
+                var got = p.Fields.FirstOrDefault(f => f.Name == field.Name);
+                if (got.Name == null) diags.Error("TN2016", p.Span, $"record pattern is missing field '{field.Name}'");
+                else CheckNested(got.Pat, field.Type);
+            }
+            foreach (var (name, _) in p.Fields)
+                if (rec.Fields.All(f => f.Name != name)) diags.Error("TN2001", p.Span, $"'{rec.Name}' has no field '{name}'");
+            covered = p.Guard == null && p.Fields.All(f => Irrefutable(f.Pat));
+        }
+        if (!covered) diags.Error("TN2016", span, $"'match' on {rec.Name} is not exhaustive", "Add a '_' arm, or a pattern whose fields always match.");
+    }
+
+    /// <summary>A nested pattern: a binder, a wildcard, a literal, a relational test, or another structure.</summary>
+    private void CheckNested(Pattern p, TType type)
+    {
+        if (p.IsWildcard || IsBinder(p)) { NoteBinder(p); return; }
+        if (p.Rel != null)
+        {
+            if (!type.IsOrdered && !Ordered(type)) diags.Error("TN2016", p.Span, $"'{p.Rel}' matches an ordered value, not {type}");
+            var saved = _inSpec;
+            _inSpec = true;
+            Expect(p.RelExpr!, type.Base);
+            _inSpec = saved;
+            return;
+        }
+        if (p.Literal != null)
+        {
+            var saved = _inSpec;
+            _inSpec = true;
+            Expect(p.Literal, type.Base);
+            _inSpec = saved;
+            return;
+        }
+        if (type.Kind == TK.Tuple && p.TupleItems != null && p.TupleItems.Count == type.Args.Count)
+        {
+            for (var k = 0; k < p.TupleItems.Count; k++) CheckNested(p.TupleItems[k], type.Args[k]);
+            return;
+        }
+        if (type.Kind == TK.Array && p.Items != null)
+        {
+            foreach (var item in p.Items) CheckNested(item, type.Elem!);
+            if (p.Rest != null) CheckNested(p.Rest, type);
+            return;
+        }
+        if (type.Kind == TK.Named && type.Decl is { Kind: TypeKind.Record, IsClass: false } rec && p.Fields != null && p.Case == rec.Name)
+        {
+            p.Record = rec;
+            foreach (var field in rec.Fields)
+            {
+                var got = p.Fields.FirstOrDefault(f => f.Name == field.Name);
+                if (got.Name != null) CheckNested(got.Pat, field.Type);
+            }
+            return;
+        }
+        diags.Error("TN2016", p.Span, $"this pattern does not match {type}");
+    }
+
+    private static bool Irrefutable(Pattern p) =>
+        p.Guard == null && p.Rel == null && p.Literal == null && (p.IsWildcard || p.Binder != null || p.Case != null && p.Fields == null && p.Items == null && p.TupleItems == null && p.Binders.Count == 0);
+
     private void BindPattern(Pattern p, TType scrutinee, bool bound = false)
     {
-        if (p.Resolved == null || p.Alternatives != null || p.Binders.Count != p.Resolved.Fields.Count) return;
-        var map = Map(p.Resolved.Owner.TypeParams, scrutinee.Args);
-        for (var k = 0; k < p.Binders.Count; k++)
+        if (p.Alternatives != null)
         {
-            var (name, type) = (p.Binders[k], p.Resolved.Fields[k].Type.Subst(map, new Dictionary<string, Dim>()));
-            if (name == "_") continue;
-            if (!bound) { Declare(name, type, false, _ghost || _inSpec, VarKind.Local, p.Span); continue; }
-            // Like quantifier variables, pattern variables in a specification are scoped to their arm.
-            if (Lookup(name) != null || _global.Contains(name) || CoreBuiltins.Contains(name))
-                diags.Error("TN2004", p.Span, $"pattern variable '{name}' shadows another name", "Pick a name not already in scope.");
-            _scopes[^1][name] = new VarInfo(type, false, true, VarKind.Local);
+            if (p.Guard != null) Expect(p.Guard, TType.Bool);
+            return;
         }
+        if (p.Resolved != null && p.Resolved.Owner.Kind != TypeKind.Enum && p.Binders.Count == p.Resolved.Fields.Count)
+        {
+            var map = Map(p.Resolved.Owner.TypeParams, scrutinee.Args);
+            for (var k = 0; k < p.Binders.Count; k++)
+                BindOne(p.Binders[k], p.Resolved.Fields[k].Type.Subst(map, new Dictionary<string, Dim>()), p.Span, bound);
+        }
+        if (p.Binder != null) BindOne(p.Binder, scrutinee, p.Span, bound);
+        if (p.TupleItems != null && scrutinee.Kind == TK.Tuple)
+            for (var k = 0; k < p.TupleItems.Count && k < scrutinee.Args.Count; k++) BindPattern(p.TupleItems[k], scrutinee.Args[k], bound);
+        if (p.Items != null && scrutinee.Kind == TK.Array)
+        {
+            foreach (var item in p.Items) BindPattern(item, scrutinee.Elem!, bound);
+            if (p.Rest != null) BindPattern(p.Rest, scrutinee, bound);
+        }
+        if (p.Fields != null && p.Record != null)
+            foreach (var (name, pat) in p.Fields)
+            {
+                var field = p.Record.Fields.FirstOrDefault(f => f.Name == name);
+                if (field != null) BindPattern(pat, field.Type, bound);
+            }
+        if (p.Guard != null) Expect(p.Guard, TType.Bool);
+    }
+
+    private void BindOne(string name, TType type, Span span, bool bound)
+    {
+        if (name == "_") return;
+        if (!bound) { Declare(name, type, false, _ghost || _inSpec, VarKind.Local, span); return; }
+        if (Lookup(name) != null || _global.Contains(name) || CoreBuiltins.Contains(name))
+            diags.Error("TN2004", span, $"pattern variable '{name}' shadows another name", "Pick a name not already in scope.");
+        _scopes[^1][name] = new VarInfo(type, false, true, VarKind.Local);
     }
 
     // ---------- expressions ----------
@@ -1154,6 +1684,8 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
                 return true;
             case TK.Named:
                 return p.Name == a.Name && p.Args.Count == a.Args.Count && p.Args.Zip(a.Args).All(x => Unify(x.First, x.Second, inst));
+            case TK.Tuple:
+                return p.Args.Count == a.Args.Count && p.Args.Zip(a.Args).All(x => Unify(x.First, x.Second, inst));
             case TK.Param: return p.Name == a.Name;
             default: return true;
         }
@@ -1233,9 +1765,46 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
                 if (at.Kind != TK.Array) { diags.Error("TN2002", ix.Span, $"only arrays can be indexed, not {at}"); return TType.Error; }
                 return at.Elem!;
             }
+            case Slice sl:
+            {
+                var at = C(sl.Array);
+                if (sl.Start != null) Expect(sl.Start, TType.Int);
+                if (sl.End != null) Expect(sl.End, TType.Int);
+                if (at.IsError) return at;
+                if (at.Kind != TK.Array) { diags.Error("TN2002", sl.Span, $"only arrays can be sliced, not {at}"); return TType.Error; }
+                return at;
+            }
+            case TupleLit tl:
+            {
+                if (tl.Elems.Count < 2) { diags.Error("TN2002", tl.Span, "a tuple needs at least two components"); return TType.Error; }
+                var args = tl.Elems.Select(x => C(x)).ToList();
+                if (args.Any(a => a.Kind == TK.Unit)) diags.Error("TN2002", tl.Span, "a tuple component cannot have type Unit");
+                return TType.Tuple(args);
+            }
+            case Query q:
+                return C(Desugar(q), expected);
             case FieldAccess fa:
             {
+                if (fa.Target is Var ev && _types.TryGetValue(ev.Name, out var en) && en.Kind == TypeKind.Enum)
+                {
+                    var member = en.Cases.FirstOrDefault(c => c.Name == en.Name + "." + fa.Field);
+                    if (member == null)
+                    {
+                        diags.Error("TN2001", fa.Span, $"'{en.Name}' has no member '{fa.Field}'",
+                            en.Cases.Count > 0 ? $"The members are: {string.Join(", ", en.Cases.Select(c => c.Name[(en.Name.Length + 1)..]))}." : null);
+                        return TType.Error;
+                    }
+                    fa.EnumCase = member;
+                    return TType.Named(en, []);
+                }
                 var tt = C(fa.Target);
+                if (tt.Kind == TK.Tuple)
+                {
+                    if (int.TryParse(fa.Field, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var idx) && idx >= 0 && idx < tt.Args.Count)
+                        return tt.Args[idx];
+                    diags.Error("TN2001", fa.Span, $"tuple {tt} has no component '{fa.Field}'", "Components are numbered from 0: t.0, t.1.");
+                    return TType.Error;
+                }
                 if (tt.IsError) return tt;
                 if (tt.Kind != TK.Named || tt.Decl!.Kind != TypeKind.Record)
                 {
@@ -1256,8 +1825,19 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
             case ArrayLit a:
             {
                 var elem = expected?.Kind == TK.Array ? expected.Elem : null;
-                foreach (var el in a.Elems)
+                for (var k = 0; k < a.Elems.Count; k++)
                 {
+                    var el = a.Elems[k];
+                    var spread = k < a.Spread.Count && a.Spread[k];
+                    if (spread)
+                    {
+                        var st = C(el, elem == null ? null : TType.ArrayOf(elem));
+                        if (st.IsError) continue;
+                        if (st.Kind != TK.Array) { diags.Error("TN2002", el.Span, $"'..' spreads an array, not {st}"); continue; }
+                        if (elem == null) elem = st.Elem;
+                        else if (st.Elem != null && !elem.Same(st.Elem)) diags.Error("TN2002", el.Span, $"this array is Array[{elem}] but the spread is {st}");
+                        continue;
+                    }
                     if (elem == null) elem = C(el);
                     else Expect(el, elem);
                 }
@@ -1424,7 +2004,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
             case "<" or "<=" or ">" or ">=":
             {
                 var lt = Operands(b);
-                if (!lt.IsError && !lt.IsOrdered) diags.Error("TN2002", b.Left.Span, $"'{b.Op}' compares numbers or dates, not {lt}");
+                if (!lt.IsError && !lt.IsOrdered && !Ordered(lt)) diags.Error("TN2002", b.Left.Span, $"'{b.Op}' compares numbers, dates or an 'ordered' type parameter, not {lt}");
                 return TType.Bool;
             }
             case "==" or "!=":
@@ -1432,9 +2012,9 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
                 var lt = Operands(b);
                 // In specifications, records, unions and type parameters compare structurally; arrays and tensors
                 // are excluded because their solver model does not have run-time equality. Executable code compares
-                // the types whose Equals agrees with that structural equality.
-                var structural = _inSpec && lt.Kind is TK.Named or TK.Param && !lt.Contains(t => t.Kind is TK.Array or TK.Tensor);
-                var executable = lt.Kind is TK.Float || lt.IsEquatable && lt.Kind != TK.Param;
+                // the types whose Equals agrees with that structural equality. A type parameter needs 'where T: equatable'.
+                var structural = _inSpec && lt.Kind is TK.Named or TK.Param or TK.Tuple && !lt.Contains(static t => t.Kind is TK.Array or TK.Tensor);
+                var executable = lt.Kind is TK.Float || Equatable(lt);
                 if (!executable && !structural)
                     diags.Error("TN2002", b.Span, $"'{b.Op}' cannot compare {lt} values{(_inSpec ? "" : " in executable code")}",
                         lt.IsInterface ? "Interface values have no equality in code: two implementations may define it differently. Compare what their methods return."
@@ -1515,6 +2095,71 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
 
     // ---------- calls ----------
 
+    /// <summary>A query is the array builtins, built immediately. Nested 'from' is flat_map; the inner lambda still sees the outer name.</summary>
+    private Expr Desugar(Query q)
+    {
+        if (q.Gens.Count == 0) return new UnitLit { Span = q.Span };
+        if (q.GroupKey != null && q.GroupBinder != q.Gens[^1].Name)
+            diags.Error("TN2013", q.Span, "'group' must group the name introduced by 'from'", $"Write 'group {q.Gens[^1].Name} by ...'.");
+        Expr Finish(string name, Expr src)
+        {
+            var cur = src;
+            if (q.Wheres.Count > 0)
+            {
+                Expr cond = q.Wheres[0];
+                for (var k = 1; k < q.Wheres.Count; k++) cond = new Binary("&&", cond, q.Wheres[k]) { Span = q.Span };
+                cur = Built(q, "filter", cur, Lam(q, name, cond));
+            }
+            if (q.Order != null) cur = Built(q, q.Descending ? "sort_by_desc" : "sort_by", cur, Lam(q, name, q.Order));
+            if (q.GroupKey != null) return Built(q, "group_by", cur, Lam(q, name, q.GroupKey));
+            return Built(q, "map", cur, Lam(q, name, q.Select!));
+        }
+        Expr At(int i)
+        {
+            var (name, src) = q.Gens[i];
+            if (i + 1 == q.Gens.Count) return Finish(name, src);
+            return Built(q, "flat_map", src, Lam(q, name, At(i + 1)));
+        }
+        var call = At(0);
+        q.Desugared = call;
+        return call;
+    }
+
+    private static Call Built(Query q, string name, params Expr[] args)
+    {
+        var c = new Call(name, args.ToList(), args.Select(_ => (string?)null).ToList()) { Span = q.Span };
+        return c;
+    }
+
+    private static Lambda Lam(Query q, string name, Expr body) => new([name], body) { Span = q.Span };
+
+    private void CheckCallConstraints(FnDecl f, Inst inst, Span span)
+    {
+        foreach (var (param, constraint, _) in f.Constraints)
+        {
+            if (!inst.Types.TryGetValue(param, out var actual) || Satisfies(actual, constraint, f.ConstraintIfaces.GetValueOrDefault(param))) continue;
+            diags.Error("TN2002", span, $"{actual} does not satisfy 'where {param}: {constraint}'",
+                constraint switch
+                {
+                    "equatable" => "Pass a type that can be compared with '==', or a type parameter with the same constraint.",
+                    "ordered" => "Pass Int, Int32, Decimal, Date, String, or a type parameter with 'where T: ordered'. Float is not ordered.",
+                    _ => $"Pass {constraint}, a class that implements it, or a type parameter constrained to it.",
+                });
+        }
+    }
+
+    private bool Satisfies(TType actual, string constraint, TypeDecl? iface)
+    {
+        if (actual.IsError) return true;
+        if (constraint == "equatable") return Equatable(actual);
+        if (constraint == "ordered") return Ordered(actual);
+        if (iface == null) return false;
+        if (actual.Kind == TK.Param)
+            return _cur.ConstraintIfaces.TryGetValue(actual.Name!, out var mine) && mine == iface;
+        if (actual.IsInterface && actual.Decl == iface) return true;
+        return actual.IsClass && actual.Decl!.Interfaces.Contains(iface);
+    }
+
     private TType InferCall(Call c, TType? expected)
     {
         var lemmaCall = _inDo;
@@ -1534,8 +2179,18 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         IReadOnlyList<string> typeVars;
         IReadOnlyList<string> dimVars = [];
         TType ret;
-        if (_fns.TryGetValue(c.Name, out var f))
+        var f = FindLocal(c.Name);
+        if (f != null || _fns.TryGetValue(c.Name, out f))
         {
+            if (f.Captures.Count > 0 && c.Args.Count == f.WrittenArity)
+            {
+                var named = c.ArgNames.Any(n => n != null);
+                foreach (var cap in f.Captures)
+                {
+                    c.Args.Add(new Var(cap.Name) { Span = c.Span });
+                    c.ArgNames.Add(named ? cap.Name : null);
+                }
+            }
             c.Target = f;
             _callSink.Add(f);
             ps = f.Params.Select(p => (p.Name, p.Type)).ToList();
@@ -1569,13 +2224,17 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         }
 
         if (c.ShapeArg != null) diags.Error("TN2013", c.Span, $"'{c.Name}' does not take a shape argument");
+        if (c.Receiver && c.ArgNames.Count > 0 && c.ArgNames[0] == null && c.ArgNames.Skip(1).Any(n => n != null) && ps.Count > 0)
+            c.ArgNames[0] = ps[0].Name;
+        var written = c.Target is { WrittenArity: > 0 } w ? w.WrittenArity : ps.Count;
         if (c.Args.Count != ps.Count)
         {
-            diags.Error("TN2007", c.Span, $"'{c.Name}' takes {ps.Count} argument(s) but was given {c.Args.Count}");
+            diags.Error("TN2007", c.Span, $"'{c.Target?.SourceName ?? c.Name}' takes {written} argument(s) but was given {c.Args.Count}");
             foreach (var a in c.Args) C(a);
             return TType.Error;
         }
-        CheckArgNames(c, ps);
+        var visible = c.Target is { WrittenArity: > 0, Captures.Count: > 0 } loc ? loc.WrittenArity : ps.Count;
+        CheckArgNames(c, ps.Take(visible).ToList(), take: visible);
 
         var ghostArgs = c.Target?.IsGhost ?? false;
         var saved = _inSpec;
@@ -1617,6 +2276,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         }
         c.TypeArgs = inst.Types;
         c.DimArgs = inst.Dims;
+        if (c.Target != null) CheckCallConstraints(c.Target, inst, c.Span);
         return ret.Subst(inst.Types, inst.Dims);
     }
 
@@ -1652,21 +2312,20 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         var rt = C(recv);
         void Rest() { foreach (var a in c.Args.Skip(1)) C(a); }
         if (rt.IsError) { Rest(); return TType.Error; }
-        if (rt.Kind != TK.Named || !(rt.Decl!.IsClass || rt.Decl.Kind == TypeKind.Interface))
+        TypeDecl? owner = rt.Kind == TK.Named && (rt.Decl!.IsClass || rt.Decl.Kind == TypeKind.Interface) ? rt.Decl : null;
+        if (rt.Kind == TK.Param && _cur.ConstraintIfaces.TryGetValue(rt.Name!, out var via))
         {
-            diags.Error("TN2002", recv.Span, $"'.{c.Name}(...)' needs a class or interface value but found {rt}",
-                rt.Kind == TK.Named ? "Records and unions have no methods; call a module function: name(x, ...)." : "Call a builtin or module function: name(x, ...).");
-            Rest();
-            return TType.Error;
+            owner = via;
+            recv.Upcast = via;
         }
-        var owner = rt.Decl;
-        var f = owner.Methods.FirstOrDefault(m => m.Member == c.Name);
+        var f = owner?.Methods.FirstOrDefault(m => m.Member == c.Name);
         if (f == null)
         {
-            diags.Error("TN2001", c.Span, $"'{owner.Name}' has no method '{c.Name}'",
-                owner.Methods.Count > 0 ? $"Its methods are: {string.Join(", ", owner.Methods.Select(m => m.Member))}." : null);
-            Rest();
-            return TType.Error;
+            // No method: 'xs.filter(...)' is the call filter(xs, ...). A real method wins when one exists.
+            recv.Upcast = null;
+            c.Method = false;
+            c.Receiver = true;
+            return InferCall(c, null);
         }
         c.Target = f;
         _callSink.Add(f);
@@ -1711,9 +2370,9 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
             $"{(shapes ? "shape" : "type")} mismatch in argument '{p.Name}' of '{c.Name}': expected {p.Type}{solved} but found {arg.Type}");
     }
 
-    private void CheckArgNames(Call c, List<(string Name, TType Type)> ps, int skip = 0)
+    private void CheckArgNames(Call c, List<(string Name, TType Type)> ps, int skip = 0, int take = int.MaxValue)
     {
-        var names = c.ArgNames.Skip(skip).ToList();
+        var names = c.ArgNames.Skip(skip).Take(take).ToList();
         var shown = skip > 0 ? $"x.{c.Name}" : c.Name;
         var named = names.Count(n => n != null);
         if (named == 0)
@@ -1922,9 +2581,9 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
                 if (!Arity(1)) return TType.Error;
                 var e = Elem(0);
                 if (e == null) return TType.Error;
-                if (!e.IsEquatable)
+                if (!Equatable(e))
                     diags.Error("TN2002", c.Args[0].Span, $"'distinct' compares elements with '==', and {e} has no '=='",
-                        "Use Int, Int32, Bool, String, Date, Decimal, or records and unions of those.");
+                        e.Kind == TK.Param ? $"Add 'where {e.Name}: equatable'." : "Use Int, Int32, Bool, String, Date, Decimal, or records and unions of those.");
                 return TType.ArrayOf(e);
             }
             case "map":
@@ -1983,8 +2642,8 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
                 if (!Arity(2)) return TType.Error;
                 var e = Elem(0);
                 var k = Lam(1, e ?? TType.Error);
-                if (!k.IsError && !k.IsOrdered && k.Kind != TK.String || k.Kind == TK.Float)
-                    diags.Error("TN2002", ((Lambda)c.Args[1]).Body.Span, $"'{c.Name}' needs a key that is Int, Int32, Decimal, Date or String, not {k}");
+                if (!k.IsError && !Ordered(k) && !(k.IsOrdered && k.Kind != TK.Float))
+                    diags.Error("TN2002", ((Lambda)c.Args[1]).Body.Span, $"'{c.Name}' needs a key that is Int, Int32, Decimal, Date, String or an 'ordered' type parameter, not {k}");
                 if (e == null) return TType.Error;
                 return c.Name is "min_by" or "max_by" ? OptionOf(e) : TType.ArrayOf(e);
             }

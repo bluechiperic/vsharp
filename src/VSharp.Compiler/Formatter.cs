@@ -185,7 +185,13 @@ public sealed class Formatter
             ClassOrInterface(t);
             return;
         }
-        var head = $"type {t.Name}{(t.TypeParams.Count > 0 ? $"[{string.Join(", ", t.TypeParams)}]" : "")} =";
+        if (t.Kind == TypeKind.Enum)
+        {
+            Line($"type {t.Name} from \"{t.EnumFrom}\"");
+            return;
+        }
+        var where = t.Constraints.Count == 0 ? "" : " where " + string.Join(", ", t.Constraints.Select(c => $"{c.Param}: {c.Constraint}"));
+        var head = $"type {t.Name}{(t.TypeParams.Count > 0 ? $"[{string.Join(", ", t.TypeParams)}]" : "")}{where} =";
         switch (t.Kind)
         {
             case TypeKind.Record:
@@ -285,11 +291,12 @@ public sealed class Formatter
         Attrs(f.Attrs);
         var generics = f.Generics.Count > 0 ? $"[{string.Join(", ", f.Generics)}]" : "";
         var ret = f.Kind == FnKind.Lemma && f.Ret.Kind == TK.Unit ? "" : $" -> {Type(f.Ret)}";
-        var ps = f.Params.Select((p, k) => k == 0 && f.Owner != null ? "self" : $"{Inline(p.Attrs)}{p.Name}: {Type(p.Type)}");
-        var sig = $"{prefix} {f.Member ?? f.Name}{generics}({string.Join(", ", ps)}){ret}";
+        var shown = f.Params.Take(f.SourceName != null && f.WrittenArity > 0 ? f.WrittenArity : f.Params.Count);
+        var ps = shown.Select((p, k) => k == 0 && f.Owner != null ? "self" : $"{Inline(p.Attrs)}{p.Name}: {Type(p.Type)}");
+        var sig = $"{prefix} {f.SourceName ?? f.Member ?? f.Name}{generics}({string.Join(", ", ps)}){ret}";
         if (f.Effects.Count > 0) sig += " effects " + string.Join(", ", f.Effects);
         if (f.Total) sig += " total";
-        var clauses = f.Requires.Count + f.Ensures.Count + f.Throws.Count + f.Decreases.Count > 0;
+        var clauses = f.Requires.Count + f.Ensures.Count + f.Throws.Count + f.Decreases.Count + f.Constraints.Count > 0;
         var noBody = _sig && f.Kind is FnKind.Fn or FnKind.Lemma || f.Owner?.Kind == TypeKind.Interface;
         if (noBody) _bodyEnd = f.EndSpan.End;
 
@@ -311,6 +318,7 @@ public sealed class Formatter
         }
         Line(sig);
         _indent++;
+        if (f.Constraints.Count > 0) Line("where " + string.Join(", ", f.Constraints.Select(c => $"{c.Param}: {c.Constraint}")));
         foreach (var r in f.Requires) Clause("requires", r);
         foreach (var e in f.Ensures) Clause("ensures", e);
         foreach (var t in f.Throws) ThrowsClause(t);
@@ -376,7 +384,7 @@ public sealed class Formatter
         }
     }
 
-    private static bool Simple(Stmt s) => s is Let or Set or Return or Assert or Print or Do or Break or Continue or Throw;
+    private static bool Simple(Stmt s) => s is Let or TupleLet or Set or Return or Assert or Print or Do or Break or Continue or Throw;
 
     private static bool Compact(List<Stmt> block) => block.Count == 1 && Simple(block[0]);
 
@@ -390,6 +398,7 @@ public sealed class Formatter
         return s switch
         {
             Let l => $"{(l.Ghost ? "ghost " : "")}{(l.Mutable ? "var" : "let")} {l.Name}{(l.Annotation != null ? ": " + Type(l.Annotation) : "")} = {Expr(l.Init)}",
+            TupleLet tl => $"let ({string.Join(", ", tl.Names)}) = {Expr(tl.Init)}",
             Set st => $"set {st.Name} = {Expr(st.Value)}",
             Return r => $"return {Expr(r.Value)}",
             Assert a => $"assert {Expr(a.Cond)}",
@@ -451,6 +460,9 @@ public sealed class Formatter
                 _indent--;
                 Line("}");
                 break;
+            case LocalFn lf:
+                Fn(lf.Fn);
+                break;
             case Try t:
                 Line("try {");
                 Body(t.Body, t.Catches[0].Span.Start);
@@ -501,10 +513,39 @@ public sealed class Formatter
         }
     }
 
-    private string Pattern(Pattern p) =>
-        p.Alternatives != null ? string.Join(" | ", p.Alternatives.Select(Pattern))
-        : p.Literal != null ? Expr(p.Literal)
-        : p.Case == null ? "_" : p.Binders.Count == 0 ? p.Case : $"{p.Case}({string.Join(", ", p.Binders)})";
+    private string QueryText(Query q)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (var (name, src) in q.Gens) sb.Append($"from {name} in {Expr(src)} ");
+        foreach (var w in q.Wheres) sb.Append($"where {Expr(w)} ");
+        if (q.Order != null) sb.Append($"orderby {Expr(q.Order)}{(q.Descending ? " descending" : "")} ");
+        if (q.GroupKey != null) sb.Append($"group {q.GroupBinder} by {Expr(q.GroupKey)}");
+        else sb.Append($"select {Expr(q.Select!)}");
+        return sb.ToString().TrimEnd();
+    }
+
+    private string Pattern(Pattern p)
+    {
+        var text = PatternCore(p);
+        return p.Guard == null ? text : $"{text} when {Expr(p.Guard)}";
+    }
+
+    private string PatternCore(Pattern p)
+    {
+        if (p.Alternatives != null) return string.Join(" | ", p.Alternatives.Select(PatternCore));
+        if (p.Literal != null) return Expr(p.Literal);
+        if (p.Rel != null) return $"{p.Rel} {Expr(p.RelExpr!)}";
+        if (p.Items != null)
+        {
+            var items = p.Items.Select(PatternCore).ToList();
+            if (p.Rest != null) items.Add(".." + PatternCore(p.Rest));
+            return "[" + string.Join(", ", items) + "]";
+        }
+        if (p.TupleItems != null) return "(" + string.Join(", ", p.TupleItems.Select(PatternCore)) + ")";
+        if (p.Fields != null) return $"{p.Case}({string.Join(", ", p.Fields.Select(f => $"{f.Name}: {PatternCore(f.Pat)}"))})";
+        if (p.Case == null) return "_";
+        return p.Binders.Count == 0 ? p.Case : $"{p.Case}({string.Join(", ", p.Binders)})";
+    }
 
     private static string Escape(string s) => string.Concat(s.Select(ch => ch switch
     {
@@ -560,11 +601,19 @@ public sealed class Formatter
                 return Paren($"{PushAlign}{string.Join($"{AlignedLine}{b.Op} ", operands)}{PopAlign}", p);
             }
             case IfExpr i: return Paren($"if {Expr(i.Cond)} then {Expr(i.Then)} else {Expr(i.Else)}", ctx > 0 ? int.MinValue : 0);
-            case Index ix: return $"{Expr(ix.Array, 7)}[{Expr(ix.At)}]";
+            case Index ix: return $"{Expr(ix.Array, 7)}[{(ix.FromEnd ? "^" : "")}{Expr(ix.At)}]";
+            case Slice sl:
+            {
+                var start = sl.Start == null ? "" : Expr(sl.Start);
+                var end = sl.End == null ? "" : Expr(sl.End);
+                return $"{Expr(sl.Array, 7)}[{start}..{end}]";
+            }
+            case TupleLit tl: return "(" + string.Join(", ", tl.Elems.Select(x => Expr(x))) + ")";
+            case Query q: return QueryText(q);
             case FieldAccess fa: return $"{Expr(fa.Target, 7)}.{fa.Field}";
             case ArrayLit a:
             {
-                var elems = a.Elems.Select(x => Expr(x)).ToList();
+                var elems = a.Elems.Select((x, i) => (i < a.Spread.Count && a.Spread[i] ? ".." : "") + Expr(x)).ToList();
                 var flat = $"[{string.Join(", ", elems)}]";
                 if (elems.Count < 2 || flat.Length <= CallWidth && !flat.Contains(AlignedLine)) return flat;
                 return $"[{PushAlign}{string.Join("," + AlignedLine, elems)}]{PopAlign}";

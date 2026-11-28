@@ -111,6 +111,29 @@ public class CompilerTests
         11
 
         """)]
+    [InlineData("features.vs", """
+        (2, 3)
+        (3, 2)
+        9
+        [2, 3]
+        [0, 7]
+        true
+        true
+        6
+        1
+        0
+        2
+        8
+        1
+        [2, 4, 6]
+        Cy
+        7
+        [4, 5]
+        [3, 2, 1]
+        [11, 21]
+        {1: [1, 1], 2: [2]}
+
+        """)]
     public void Sample_verifies_compiles_to_il_and_runs(string sample, string expectedOutput)
     {
         Check.Equal(expectedOutput.Replace("\r\n", "\n").Replace("\r", "\n"), Run(Build(sample)));

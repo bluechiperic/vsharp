@@ -143,7 +143,7 @@ public sealed class Dim
 
 // ---------- Types ----------
 
-public enum TK { Int, Bool, Unit, Float, Array, Tensor, Named, Param, Error, String, Date, Decimal, Int32, Map, Set }
+public enum TK { Int, Bool, Unit, Float, Array, Tensor, Named, Param, Error, String, Date, Decimal, Int32, Map, Set, Tuple }
 
 public enum ElemType { Float32, Float64 }
 
@@ -174,6 +174,7 @@ public sealed class TType
     public static TType ArrayOf(TType elem) => new() { Kind = TK.Array, Elem = elem };
     public static TType MapOf(TType key, TType value) => new() { Kind = TK.Map, Args = [key, value] };
     public static TType SetOf(TType elem) => new() { Kind = TK.Set, Elem = elem };
+    public static TType Tuple(IReadOnlyList<TType> args) => new() { Kind = TK.Tuple, Args = args };
     public static TType Tensor(ElemType e, IReadOnlyList<Dim> dims) => new() { Kind = TK.Tensor, ElemType = e, Dims = dims };
     public static TType Unresolved(string name, IReadOnlyList<TType> args, Span span) => new() { Kind = TK.Named, Name = name, Args = args, Span = span };
     public static TType Named(TypeDecl decl, IReadOnlyList<TType> args) => new() { Kind = TK.Named, Name = decl.Name, Decl = decl, Args = args };
@@ -205,6 +206,7 @@ public sealed class TType
     {
         TK.Int or TK.Int32 or TK.Bool or TK.String or TK.Date or TK.Decimal or TK.Param or TK.Error => true,
         TK.Named => !DeepContains(t => t.Kind is TK.Array or TK.Tensor or TK.Map or TK.Set or TK.Float || t.IsInterface),
+        TK.Tuple => Args.All(a => a.IsEquatable),
         _ => false,
     };
 
@@ -233,6 +235,7 @@ public sealed class TType
             TK.Tensor => ElemType == o.ElemType && Dims.Count == o.Dims.Count && Dims.Zip(o.Dims).All(p => p.First.PolyEquals(p.Second)),
             TK.Named => Name == o.Name && Args.Count == o.Args.Count && Args.Zip(o.Args).All(p => p.First.Same(p.Second)),
             TK.Param => Name == o.Name,
+            TK.Tuple => Args.Count == o.Args.Count && Args.Zip(o.Args).All(p => p.First.Same(p.Second)),
             _ => true,
         };
     }
@@ -258,6 +261,8 @@ public sealed class TType
                 return Keep(Tensor(ElemType, Dims.Select(d => d.Subst(dims)).ToList()), types, dims);
             case TK.Named when Decl != null:
                 return Keep(Named(Decl, Args.Select(a => a.Subst(types, dims)).ToList()), types, dims);
+            case TK.Tuple:
+                return Tuple(Args.Select(a => a.Subst(types, dims)).ToList());
             default:
                 return this;
         }
@@ -276,6 +281,7 @@ public sealed class TType
             TK.Map => $"Map[{Key}, {Value}]",
             TK.Tensor => $"Tensor[{(ElemType == ElemType.Float64 ? "Float64; " : "")}{string.Join(", ", Dims)}]",
             TK.Named or TK.Param => Args.Count == 0 ? Name! : $"{Name}[{string.Join(", ", Args)}]",
+            TK.Tuple => $"({string.Join(", ", Args)})",
             TK.Error => "<error>",
             _ => Kind.ToString(),
         };
@@ -374,7 +380,9 @@ public sealed class Call(string name, List<Expr> args, List<string?> argNames) :
     public Dictionary<string, TType> TypeArgs { get; set; } = [];
     public Dictionary<string, Dim> DimArgs { get; set; } = [];
     /// <summary>'x.name(args)': a method call. The receiver is Args[0] and <see cref="Name"/> is the method's own name.</summary>
-    public bool Method { get; init; }
+    public bool Method { get; set; }
+    /// <summary>Written as a receiver call and resolved to a function, with the receiver as the first argument.</summary>
+    public bool Receiver { get; set; }
     /// <summary>'await f(...)', which may only be the whole value of a let, var, set, return or do statement.</summary>
     public bool Awaited { get; set; }
     /// <summary>The exception built by 'throw E(...)'.</summary>
@@ -384,16 +392,56 @@ public sealed class Call(string name, List<Expr> args, List<string?> argNames) :
     public bool IsBuiltin => Target == null && Case == null && Record == null && Exception == null;
 }
 
-public sealed class Index(Expr array, Expr at) : Expr { public Expr Array { get; } = array; public Expr At { get; } = at; }
+public sealed class Index(Expr array, Expr at) : Expr
+{
+    public Expr Array { get; } = array;
+    public Expr At { get; } = at;
+    /// <summary>'a[^k]' is the element k places from the end, with k starting at 1.</summary>
+    public bool FromEnd { get; set; }
+}
+
+/// <summary>'a[i..j]': the half-open slice from i inclusive to j exclusive. A missing bound is 0 or len(a).</summary>
+public sealed class Slice(Expr array, Expr? start, Expr? end) : Expr
+{
+    public Expr Array { get; } = array;
+    public Expr? Start { get; } = start;
+    public Expr? End { get; } = end;
+}
+
+public sealed class TupleLit(List<Expr> elems) : Expr { public List<Expr> Elems { get; } = elems; }
+
+/// <summary>
+/// 'from x in xs where ... orderby ... select ...': another spelling of map, filter, sort_by and flat_map.
+/// The checker desugars it; the formatter prints this form.
+/// </summary>
+public sealed class Query : Expr
+{
+    public List<(string Name, Expr Source)> Gens { get; } = [];
+    public List<Expr> Wheres { get; } = [];
+    public Expr? Order { get; set; }
+    public bool Descending { get; set; }
+    public Expr? Select { get; set; }
+    public string? GroupBinder { get; set; }
+    public Expr? GroupKey { get; set; }
+    /// <summary>The array builtin call this query stands for, filled in by the checker.</summary>
+    public Expr? Desugared { get; set; }
+}
 
 public sealed class FieldAccess(Expr target, string field) : Expr
 {
     public Expr Target { get; } = target;
     public string Field { get; } = field;
     public FieldDecl? Resolved { get; set; }
+    /// <summary>Set when this is 'EnumName.Member' rather than a field of a value.</summary>
+    public CaseDecl? EnumCase { get; set; }
 }
 
-public sealed class ArrayLit(List<Expr> elems) : Expr { public List<Expr> Elems { get; } = elems; }
+public sealed class ArrayLit(List<Expr> elems) : Expr
+{
+    public List<Expr> Elems { get; } = elems;
+    /// <summary>Parallel to <see cref="Elems"/>: true where the element was written '..e'.</summary>
+    public List<bool> Spread { get; } = [];
+}
 
 public sealed class TensorLit(ElemType elem, List<long> shape, List<double> values, List<string> texts) : Expr
 {
@@ -430,8 +478,25 @@ public sealed class Pattern
     public Expr? Literal { get; init; }
     /// <summary>An or-pattern 'p1 | p2 | ...'; its alternatives bind no names.</summary>
     public List<Pattern>? Alternatives { get; init; }
+    /// <summary>A relational test such as '&gt; 0'. The scrutinee is the left operand.</summary>
+    public string? Rel { get; set; }
+    public Expr? RelExpr { get; set; }
+    /// <summary>An extra condition, 'p when e'. The arm is skipped when e is false.</summary>
+    public Expr? Guard { get; set; }
+    /// <summary>The fixed elements of an array pattern. <see cref="Rest"/> is the '..' element, if any.</summary>
+    public List<Pattern>? Items { get; set; }
+    public Pattern? Rest { get; set; }
+    /// <summary>The components of a tuple pattern.</summary>
+    public List<Pattern>? TupleItems { get; set; }
+    /// <summary>The named fields of a record pattern.</summary>
+    public List<(string Name, Pattern Pat)>? Fields { get; set; }
+    /// <summary>A name that binds the whole scrutinee, set by the checker.</summary>
+    public string? Binder { get; set; }
+    /// <summary>Set when <see cref="Fields"/> matches a record.</summary>
+    public TypeDecl? Record { get; set; }
 
-    public bool IsWildcard => Case == null && Literal == null && Alternatives == null;
+    public bool IsWildcard => Case == null && Literal == null && Alternatives == null && Rel == null
+        && Items == null && TupleItems == null && Fields == null && Guard == null && Binder == null;
 }
 
 public sealed class MatchExpr(Expr scrutinee, List<(Pattern Pattern, Expr Body)> arms) : Expr
@@ -450,6 +515,17 @@ public abstract class Stmt
     /// <summary>Ghost statements are verified and then erased; they never run.</summary>
     public bool Ghost { get; set; }
 }
+
+/// <summary>'let (a, b) = e': names for the components of a tuple.</summary>
+public sealed class TupleLet(List<string> names, Expr init) : Stmt
+{
+    public List<string> Names { get; } = names;
+    public Expr Init { get; } = init;
+    public TType VarType { get; set; } = TType.Error;
+}
+
+/// <summary>A function declared inside another function. It is verified on its own and may capture immutable names.</summary>
+public sealed class LocalFn(FnDecl fn) : Stmt { public FnDecl Fn { get; } = fn; }
 
 public sealed class Let(string name, bool mutable, TType? annotation, Expr init) : Stmt
 {
@@ -575,7 +651,7 @@ public enum FnKind { Fn, Spec, Lemma, Extern, Grad }
 
 public sealed class FnDecl
 {
-    public required string Name { get; init; }
+    public required string Name { get; set; }
     public required Span NameSpan { get; init; }
     public FnKind Kind { get; set; } = FnKind.Fn;
     public int Start { get; init; }
@@ -585,6 +661,15 @@ public sealed class FnDecl
     public List<string> TypeParams { get; } = [];
     public List<Param> Params { get; } = [];
     public TType Ret { get; set; } = TType.Unit;
+    /// <summary>'where T: equatable', 'where T: ordered', or 'where T: Interface'.</summary>
+    public List<(string Param, string Constraint, Span Span)> Constraints { get; } = [];
+    /// <summary>The interface named by a constraint, once resolved.</summary>
+    public Dictionary<string, TypeDecl> ConstraintIfaces { get; } = [];
+    /// <summary>The name as written, when <see cref="Name"/> is mangled (a local function).</summary>
+    public string? SourceName { get; set; }
+    /// <summary>How many arguments a call writes. The rest of <see cref="Params"/> are captured names.</summary>
+    public int WrittenArity { get; set; }
+    public List<Param> Captures { get; } = [];
     public List<Expr> Requires { get; } = [];
     public List<Expr> Ensures { get; } = [];
     public List<Expr> Decreases { get; } = [];
@@ -626,7 +711,7 @@ public sealed class FnDecl
     public bool IsAbstract => Owner?.Kind == TypeKind.Interface;
 }
 
-public enum TypeKind { Record, Union, Refinement, Interface }
+public enum TypeKind { Record, Union, Refinement, Interface, Enum }
 
 public sealed class FieldDecl(string name, TType type, Span span)
 {
@@ -644,6 +729,8 @@ public sealed class CaseDecl
     public List<FieldDecl> Fields { get; } = [];
     public TypeDecl Owner { get; set; } = null!;
     public int Index { get; set; }
+    /// <summary>The underlying integer of an enum member.</summary>
+    public long EnumValue { get; set; }
 }
 
 public sealed class TypeDecl
@@ -653,6 +740,11 @@ public sealed class TypeDecl
     public required TypeKind Kind { get; init; }
     public int Start { get; init; }
     public List<string> TypeParams { get; } = [];
+    /// <summary>'where T: equatable' on a type declaration.</summary>
+    public List<(string Param, string Constraint, Span Span)> Constraints { get; } = [];
+    /// <summary>'type Day from "System.DayOfWeek"': the CLR enum this type stands for.</summary>
+    public string? EnumFrom { get; init; }
+    public Type? EnumClr { get; set; }
     public List<FieldDecl> Fields { get; } = [];
     public List<CaseDecl> Cases { get; } = [];
     public TType? Base { get; set; }

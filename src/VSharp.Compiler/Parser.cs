@@ -22,7 +22,7 @@ public static class Lexer
     private static readonly string[] Symbols =
     [
         "==>", "==", "=>", "!=", "<=", ">=", "->", "&&", "||", "..",
-        "(", ")", "{", "}", "[", "]", ",", ":", ";", "=", "<", ">", "+", "-", "*", "/", "%", "!", ".", "?", "|", "@",
+        "(", ")", "{", "}", "[", "]", ",", ":", ";", "=", "<", ">", "+", "-", "*", "/", "%", "!", ".", "?", "|", "@", "^",
     ];
 
     public static List<Token> Lex(string src, int file = 0) => Lex(src, out _, file);
@@ -326,6 +326,25 @@ public sealed class Parser(List<Token> toks)
             do typeParams.Add(Ident("a type parameter").Text); while (TrySym(","));
             Sym("]");
         }
+        if (TryWord("from"))
+        {
+            if (Cur.Kind != Tok.Str) throw Fail("expected the name of a .NET enum in quotes", "Write: type Day from \"System.DayOfWeek\".");
+            var clr = Next();
+            var enumDecl = new TypeDecl { Name = name.Text, NameSpan = name.Span, Kind = TypeKind.Enum, Start = start.Start, Attrs = attrs, EnumFrom = clr.Text };
+            enumDecl.TypeParams.AddRange(typeParams);
+            return enumDecl;
+        }
+        var constraints = new List<(string Param, string Constraint, Span Span)>();
+        if (TryKw("where"))
+        {
+            do
+            {
+                var p = Ident("a type parameter");
+                Sym(":");
+                var c = Ident("a constraint");
+                constraints.Add((p.Text, c.Text, From(p)));
+            } while (TrySym(","));
+        }
         Sym("=");
         TypeDecl decl;
         if (TrySym("{"))
@@ -356,6 +375,7 @@ public sealed class Parser(List<Token> toks)
             decl.Pred = ParseExpr();
         }
         decl.TypeParams.AddRange(typeParams);
+        foreach (var c in constraints) decl.Constraints.Add(c);
         return decl;
     }
 
@@ -423,7 +443,17 @@ public sealed class Parser(List<Token> toks)
 
         while (true)
         {
-            if (TryKw("requires")) fn.Requires.Add(ParseExpr());
+            if (TryKw("where"))
+            {
+                do
+                {
+                    var p = Ident("a type parameter");
+                    Sym(":");
+                    var c = Ident("a constraint");
+                    fn.Constraints.Add((p.Text, c.Text, From(p)));
+                } while (TrySym(","));
+            }
+            else if (TryKw("requires")) fn.Requires.Add(ParseExpr());
             else if (TryKw("ensures")) fn.Ensures.Add(ParseExpr());
             else if (IsKw("decreases"))
             {
@@ -484,6 +514,15 @@ public sealed class Parser(List<Token> toks)
 
     public TType ParseTypeRef()
     {
+        if (TrySym("("))
+        {
+            var args = new List<TType> { ParseTypeRef() };
+            if (!TrySym(",")) throw Fail("a tuple type needs at least two components", "Write (A, B).");
+            do args.Add(ParseTypeRef()); while (TrySym(","));
+            Sym(")");
+            if (args.Count > 7) throw Fail("a tuple has at most 7 components");
+            return TType.Tuple(args);
+        }
         var t = Ident("a type");
         switch (t.Text)
         {
@@ -597,9 +636,19 @@ public sealed class Parser(List<Token> toks)
     {
         var ghost = TryKw("ghost");
         if (ghost && !IsKw("let") && !IsKw("var")) throw Fail("'ghost' must be followed by 'let' or 'var'");
+        if (IsKw("fn")) return new LocalFn(ParseFn([], Cur));
         if (IsKw("let") || IsKw("var"))
         {
             var mutable = Next().Text == "var";
+            if (!mutable && TrySym("("))
+            {
+                var names = new List<string>();
+                do names.Add(Ident("a variable name").Text); while (TrySym(","));
+                if (names.Count < 2) throw Fail("a tuple binding needs at least two names", "Write let (a, b) = e.");
+                Sym(")");
+                Sym("=");
+                return new TupleLet(names, ParseValue());
+            }
             var name = Ident("a variable name").Text;
             var ann = TrySym(":") ? ParseTypeRef() : null;
             Sym("=");
@@ -736,26 +785,80 @@ public sealed class Parser(List<Token> toks)
     {
         var start = Cur;
         var first = ParsePatternAlt();
-        if (!IsSym("|")) return first;
-        var alts = new List<Pattern> { first };
-        while (TrySym("|")) alts.Add(ParsePatternAlt());
-        return new Pattern { Alternatives = alts, Span = From(start) };
+        Pattern p;
+        if (!IsSym("|")) p = first;
+        else
+        {
+            var alts = new List<Pattern> { first };
+            while (TrySym("|")) alts.Add(ParsePatternAlt());
+            p = new Pattern { Alternatives = alts, Span = From(start) };
+        }
+        if (TryWord("when")) p.Guard = ParseExpr();
+        return p;
     }
 
     private Pattern ParsePatternAlt()
     {
         var start = Cur;
+        if (IsSym("<") || IsSym(">") || IsSym("<=") || IsSym(">=") || IsSym("==") || IsSym("!="))
+        {
+            var op = Next().Text;
+            return new Pattern { Rel = op, RelExpr = ParseExpr(), Span = From(start) };
+        }
+        if (TrySym("["))
+        {
+            var items = new List<Pattern>();
+            Pattern? rest = null;
+            if (!IsSym("]"))
+            {
+                while (true)
+                {
+                    if (TrySym("..")) { rest = ParsePatternAlt(); break; }
+                    items.Add(ParsePatternAlt());
+                    if (!TrySym(",")) break;
+                    if (IsSym("]")) break;
+                }
+            }
+            Sym("]");
+            return new Pattern { Items = items, Rest = rest, Span = From(start) };
+        }
+        if (TrySym("("))
+        {
+            var items = new List<Pattern> { ParsePatternAlt() };
+            if (!TrySym(",")) throw Fail("a tuple pattern needs at least two components");
+            do items.Add(ParsePatternAlt()); while (TrySym(","));
+            Sym(")");
+            return new Pattern { TupleItems = items, Span = From(start) };
+        }
         if (Cur.Kind is Tok.Int or Tok.Dec or Tok.Str || IsKw("true") || IsKw("false") || IsSym("-") && Peek().Kind is Tok.Int or Tok.Dec)
             return new Pattern { Literal = ParseUnary(), Span = From(start) };
         var name = Ident("a case name, a literal or '_'");
         if (name.Text == "_") return new Pattern { Case = null, Span = name.Span };
-        var binders = new List<string>();
+        if (TrySym("."))
+        {
+            var member = Ident("an enum member").Text;
+            return new Pattern { Case = name.Text + "." + member, Span = From(start) };
+        }
         if (TrySym("("))
         {
+            if (Cur.Kind == Tok.Ident && Peek().Kind == Tok.Sym && Peek().Text == ":")
+            {
+                var fields = new List<(string, Pattern)>();
+                do
+                {
+                    var f = Ident("a field name").Text;
+                    Sym(":");
+                    fields.Add((f, ParsePatternAlt()));
+                } while (TrySym(","));
+                Sym(")");
+                return new Pattern { Case = name.Text, Fields = fields, Span = From(start) };
+            }
+            var binders = new List<string>();
             if (!IsSym(")")) do binders.Add(Ident("a binder name or '_'").Text); while (TrySym(","));
             Sym(")");
+            return new Pattern { Case = name.Text, Binders = binders, Span = From(start) };
         }
-        return new Pattern { Case = name.Text, Binders = binders, Span = From(start) };
+        return new Pattern { Case = name.Text, Span = From(start) };
     }
 
     // ---------- expressions ----------
@@ -824,12 +927,41 @@ public sealed class Parser(List<Token> toks)
         {
             if (TrySym("["))
             {
-                var at = ParseExpr();
-                Sym("]");
-                e = At(start, new Index(e, at));
+                if (TrySym("^"))
+                {
+                    var at = ParseExpr();
+                    Sym("]");
+                    e = At(start, new Index(e, at) { FromEnd = true });
+                }
+                else if (TrySym(".."))
+                {
+                    Expr? end = IsSym("]") ? null : ParseExpr();
+                    Sym("]");
+                    e = At(start, new Slice(e, null, end));
+                }
+                else
+                {
+                    var at = ParseExpr();
+                    if (TrySym(".."))
+                    {
+                        Expr? end = IsSym("]") ? null : ParseExpr();
+                        Sym("]");
+                        e = At(start, new Slice(e, at, end));
+                    }
+                    else
+                    {
+                        Sym("]");
+                        e = At(start, new Index(e, at));
+                    }
+                }
             }
             else if (TrySym("."))
             {
+                if (Cur.Kind == Tok.Int)
+                {
+                    e = At(start, new FieldAccess(e, Next().Text));
+                    continue;
+                }
                 var member = Ident("a field or method name").Text;
                 if (IsSym("("))
                 {
@@ -966,15 +1098,29 @@ public sealed class Parser(List<Token> toks)
         {
             if (TrySym(")")) return At(start, new UnitLit());
             var inner = ParseExpr();
+            if (!TrySym(",")) { Sym(")"); return inner; }
+            var elems = new List<Expr> { inner };
+            do elems.Add(ParseExpr()); while (TrySym(","));
             Sym(")");
-            return inner;
+            if (elems.Count > 7) throw Fail("a tuple has at most 7 components");
+            return At(start, new TupleLit(elems));
         }
         if (TrySym("["))
         {
             var elems = new List<Expr>();
-            if (!IsSym("]")) do elems.Add(ParseExpr()); while (TrySym(","));
+            var spreads = new List<bool>();
+            if (!IsSym("]"))
+            {
+                do
+                {
+                    spreads.Add(TrySym(".."));
+                    elems.Add(ParseExpr());
+                } while (TrySym(","));
+            }
             Sym("]");
-            return At(start, new ArrayLit(elems));
+            var lit = new ArrayLit(elems);
+            lit.Spread.AddRange(spreads);
+            return At(start, lit);
         }
         if (TryKw("if"))
         {
@@ -1001,6 +1147,8 @@ public sealed class Parser(List<Token> toks)
         }
         if (IsKw("forall") || IsKw("exists")) return At(start, ParseQuant());
         if (TryKw("tensor")) return At(start, ParseTensorLit());
+        if (Cur.Kind == Tok.Ident && Cur.Text == "from" && Peek().Kind == Tok.Ident && Peek(2).Kind == Tok.Kw && Peek(2).Text == "in")
+            return At(start, ParseQuery());
         if (Cur.Kind == Tok.Ident)
         {
             var name = Next();
@@ -1033,6 +1181,38 @@ public sealed class Parser(List<Token> toks)
             else if (toks[k].Text == "]" && --depth == 0) return k + 1 < toks.Count && toks[k + 1].Kind == Tok.Sym && toks[k + 1].Text == "(";
         }
         return false;
+    }
+
+    /// <summary>'from x in e where ... orderby ... select ...'. 'from' is not a keyword; this is only a query when 'in' follows the binder.</summary>
+    private Query ParseQuery()
+    {
+        var q = new Query();
+        while (true)
+        {
+            Word("from");
+            var name = Ident("a name").Text;
+            Kw("in");
+            q.Gens.Add((name, ParseExpr()));
+            if (!(Cur.Kind == Tok.Ident && Cur.Text == "from")) break;
+        }
+        while (TryKw("where")) q.Wheres.Add(ParseExpr());
+        if (TryWord("orderby"))
+        {
+            q.Order = ParseExpr();
+            q.Descending = TryWord("descending");
+        }
+        if (TryWord("group"))
+        {
+            q.GroupBinder = Ident("the name being grouped").Text;
+            Word("by");
+            q.GroupKey = ParseExpr();
+        }
+        else
+        {
+            Word("select");
+            q.Select = ParseExpr();
+        }
+        return q;
     }
 
     private Quant ParseQuant()

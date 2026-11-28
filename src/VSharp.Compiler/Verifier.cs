@@ -263,6 +263,12 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
             ["Mp"] = ("(Mp 2)", "(par (p!K p!V) ((mkm (mget (Array p!K (t.Option p!V))) (msize Int) (mkeys (Arr p!K)))))", ["Option", "Arr"]),
             ["St"] = ("(St 1)", "(par (p!T) ((mks (smem (Array p!T Bool)) (ssize Int) (sitems (Arr p!T)))))", ["Arr"]),
         };
+        for (var n = 2; n <= 7; n++)
+        {
+            var pars = string.Join(" ", Enumerable.Range(0, n).Select(i => $"p!{i}"));
+            var fields = string.Join(" ", Enumerable.Range(0, n).Select(i => $"(tup{n}.{i} p!{i})"));
+            decls[$"Tup{n}"] = ($"(Tup{n} {n})", $"(par ({pars}) ((c.Tup{n} {fields})))", []);
+        }
         static void DepsOf(TType t, HashSet<string> into)
         {
             switch (t.Kind)
@@ -274,7 +280,16 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
                     into.Add(t.Name!);
                     foreach (var a in t.Args) DepsOf(a, into);
                     break;
+                case TK.Tuple:
+                    into.Add("Tup" + t.Args.Count);
+                    foreach (var a in t.Args) DepsOf(a, into);
+                    break;
             }
+        }
+        foreach (var t in module.Types.Where(t => t.Kind == TypeKind.Enum && t.Cases.Count > 0))
+        {
+            var ctors = string.Join(" ", t.Cases.Select(c => $"(c.{c.Name})"));
+            decls[t.Name] = ($"(t.{t.Name} 0)", $"({ctors})", []);
         }
         foreach (var t in module.Types.Where(t => t.Kind is TypeKind.Record or TypeKind.Union))
         {
@@ -331,6 +346,7 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
         TK.Tensor => "Tensor",
         TK.Named => t.Args.Count == 0 ? $"t.{t.Name}" : $"(t.{t.Name} {string.Join(" ", t.Args.Select(a => SortIn(a, param)))})",
         TK.Param => param(t.Name!),
+        TK.Tuple => $"(Tup{t.Args.Count} {string.Join(" ", t.Args.Select(a => SortIn(a, param)))})",
         _ => "Bool",
     };
 
@@ -345,6 +361,7 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
         TK.Map => $"Map<{Mangle(t.Key, owner)},{Mangle(t.Value, owner)}>",
         TK.Named => t.Args.Count == 0 ? t.Name! : $"{t.Name}<{string.Join(",", t.Args.Select(a => Mangle(a, owner)))}>",
         TK.Param => $"{owner.Name}.{t.Name}",
+        TK.Tuple => $"(Tup{t.Args.Count} {string.Join(" ", t.Args.Select(a => Mangle(a, owner)))})",
         _ => SortIn(t, p => p),
     };
 
@@ -405,6 +422,16 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
             Declare($"(declare-const {sym} {Sort(p.Type)})");
             Bind(s, p.Name, sym, p.Type);
             Assume(s, p.Type, sym);
+        }
+        foreach (var (param, constraint, _) in f.Constraints.Where(c => c.Constraint == "ordered"))
+        {
+            var sort = $"p.{f.Name}.{param}";
+            var ord = $"ord.{f.Name}.{param}";
+            Declare($"(declare-fun {ord} ({sort} {sort}) Bool)");
+            // A strict total order: exactly one of a < b, a = b, b < a, and it is transitive.
+            s.Path.Add($"(forall ((a {sort}) (b {sort})) (or (= a b) ({ord} a b) ({ord} b a)))");
+            s.Path.Add($"(forall ((a {sort}) (b {sort})) (=> ({ord} a b) (not (or (= a b) ({ord} b a)))))");
+            s.Path.Add($"(forall ((a {sort}) (b {sort}) (c {sort})) (=> (and ({ord} a b) ({ord} b c)) ({ord} a c)))");
         }
         if (f.Implements is { } im)
             foreach (var r in im.Requires)
@@ -480,6 +507,15 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
                 if (!l.Mutable) s.Facts.Add($"{l.Name} == {Text(l.Init)}");
                 return s;
             }
+            case TupleLet tl:
+            {
+                var v = T(tl.Init, CodeTx(s, false));
+                for (var k = 0; k < tl.Names.Count; k++)
+                    Bind(s, tl.Names[k], TupleAt(tl.VarType, v, k), tl.VarType.Args[k]);
+                return s;
+            }
+            case LocalFn:
+                return s;
             case Set st:
             {
                 var v = T(st.Value, CodeTx(s, st.Ghost));
@@ -528,18 +564,11 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
                     var cond = PatternCond(p, m.Scrutinee.Type, sc, earlier, CodeTx(s, m.Ghost));
                     st.Path.Add(cond);
                     st.Facts.Add($"{Text(m.Scrutinee)} is {PatternText(p)}");
-                    if (p.Resolved != null)
+                    BindTerms(p, m.Scrutinee.Type, sc, (name, term, ty) =>
                     {
-                        var map = Checker.Map(p.Resolved.Owner.TypeParams, m.Scrutinee.Type.Args);
-                        for (var k = 0; k < p.Binders.Count; k++)
-                        {
-                            if (p.Binders[k] == "_") continue;
-                            var ft = p.Resolved.Fields[k].Type.Subst(map, new Dictionary<string, Dim>());
-                            var term = $"(s.{p.Resolved.Name}.{p.Resolved.Fields[k].Name} {sc})";
-                            Bind(st, p.Binders[k], term, ft);
-                            Assume(st, ft, term);
-                        }
-                    }
+                        Bind(st, name, term, ty);
+                        Assume(st, ty, term);
+                    }, new Tx(st, st.Store));
                     outs.Add(Exec(body, st));
                 }
                 return Join(outs, n, nf);
@@ -651,11 +680,116 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
     /// <summary>The condition under which an arm matches. Arms are disjoint except '_', which takes what is left.</summary>
     private string PatternCond(Pattern p, TType scrutinee, string sc, List<string> earlier, Tx tx)
     {
-        string Alt(Pattern a) => a.Resolved != null ? Tester(a.Resolved, scrutinee, sc, tx) : $"(= {sc} {T(a.Literal!, tx)})";
-        if (p.IsWildcard) return Not(Or(earlier));
-        var cond = p.Alternatives != null ? Or(p.Alternatives.Select(Alt).ToList()) : Alt(p);
+        if (p.IsWildcard || p.Guard == null && Always(p)) return Not(Or(earlier));
+        var cond = p.Alternatives != null ? Or(p.Alternatives.Select(a => Pat(a, scrutinee, sc, tx)).ToList()) : Pat(p, scrutinee, sc, tx);
+        if (p.Guard != null) cond = $"(and {cond} {T(p.Guard, tx)})";
         earlier.Add(cond);
         return cond;
+    }
+
+    /// <summary>A pattern that matches every value of its type: a name, a tuple of such patterns, or '[..rest]'.</summary>
+    private static bool Always(Pattern p) =>
+        p.Guard == null && p.Rel == null && p.Literal == null && p.Alternatives == null && p.Resolved == null
+        && (p.Binder != null || p.IsWildcard
+            || p.TupleItems != null && p.TupleItems.All(Always)
+            || p.Items != null && p.Items.Count == 0 && p.Rest != null && Always(p.Rest)
+            || p.Fields != null && p.Fields.All(f => Always(f.Pat)));
+
+    /// <summary>The condition of one pattern against a term already in hand. 'true' when the pattern cannot fail.</summary>
+    private string Pat(Pattern p, TType type, string term, Tx tx)
+    {
+        if (p.IsWildcard || p.Binder != null && p.Rel == null && p.Literal == null && p.Items == null && p.TupleItems == null && p.Fields == null && p.Resolved == null)
+            return "true";
+        if (p.Literal != null) return $"(= {term} {T(p.Literal, tx)})";
+        if (p.Rel != null) return Cmp(p.Rel, term, T(p.RelExpr!, tx), type);
+        if (p.Resolved != null && p.Resolved.Owner.Kind == TypeKind.Enum) return $"(= {term} c.{p.Resolved.Name})";
+        if (p.Resolved != null) return Tester(p.Resolved, type, term, tx);
+        var parts = new List<string>();
+        if (p.TupleItems != null)
+            for (var k = 0; k < p.TupleItems.Count && type.Kind == TK.Tuple; k++)
+                parts.Add(Pat(p.TupleItems[k], type.Args[k], TupleAt(type, term, k), tx));
+        if (p.Items != null && type.Kind == TK.Array)
+        {
+            parts.Add(p.Rest == null ? $"(= (alen {term}) {p.Items.Count})" : $"(>= (alen {term}) {p.Items.Count})");
+            for (var k = 0; k < p.Items.Count; k++)
+                parts.Add(Pat(p.Items[k], type.Elem!, $"(select (elems {term}) {k})", tx));
+        }
+        if (p.Fields != null && p.Record != null)
+            foreach (var (name, pat) in p.Fields)
+            {
+                var field = p.Record.Fields.FirstOrDefault(f => f.Name == name);
+                if (field == null) continue;
+                parts.Add(Pat(pat, field.Type, $"(s.{p.Record.Name}.{name} {term})", tx));
+            }
+        parts.RemoveAll(x => x == "true");
+        if (parts.Count == 0) return "true";
+        return parts.Count == 1 ? parts[0] : $"(and {string.Join(" ", parts)})";
+    }
+
+    private string Cmp(string op, string left, string right, TType type)
+    {
+        if (type.Kind == TK.Param)
+        {
+            var ord = $"ord.{_cur.Name}.{type.Name}";
+            return op switch
+            {
+                "<" => $"({ord} {left} {right})",
+                ">" => $"({ord} {right} {left})",
+                "<=" => $"(or (= {left} {right}) ({ord} {left} {right}))",
+                ">=" => $"(or (= {left} {right}) ({ord} {right} {left}))",
+                "==" => $"(= {left} {right})",
+                _ => $"(not (= {left} {right}))",
+            };
+        }
+        if (type.Kind == TK.Float)
+            return op switch
+            {
+                "<" => $"(fp.lt {left} {right})", "<=" => $"(fp.leq {left} {right})",
+                ">" => $"(fp.gt {left} {right})", ">=" => $"(fp.geq {left} {right})",
+                "==" => $"(fp.eq {left} {right})", _ => $"(not (fp.eq {left} {right}))",
+            };
+        return op == "!=" ? $"(not (= {left} {right}))" : $"({op} {left} {right})";
+    }
+
+    private static string TupleAt(TType type, string term, int index) => $"(tup{type.Args.Count}.{index} {term})";
+
+    /// <summary>Binds the names of a pattern to terms. A '..rest' name is a fresh array defined as the tail.</summary>
+    private void BindTerms(Pattern p, TType type, string term, Action<string, string, TType> bind, Tx tx)
+    {
+        if (p.Alternatives != null) return;
+        if (p.Binder != null) bind(p.Binder, term, type);
+        if (p.Resolved is { } c && c.Owner.Kind != TypeKind.Enum && p.Binders.Count == c.Fields.Count)
+        {
+            var map = Checker.Map(c.Owner.TypeParams, type.Args);
+            for (var k = 0; k < p.Binders.Count; k++)
+            {
+                if (p.Binders[k] == "_") continue;
+                var ft = c.Fields[k].Type.Subst(map, new Dictionary<string, Dim>());
+                bind(p.Binders[k], $"(s.{c.Name}.{c.Fields[k].Name} {term})", ft);
+            }
+        }
+        if (p.TupleItems != null && type.Kind == TK.Tuple)
+            for (var k = 0; k < p.TupleItems.Count && k < type.Args.Count; k++)
+                BindTerms(p.TupleItems[k], type.Args[k], TupleAt(type, term, k), bind, tx);
+        if (p.Items != null && type.Kind == TK.Array)
+        {
+            for (var k = 0; k < p.Items.Count; k++)
+                BindTerms(p.Items[k], type.Elem!, $"(select (elems {term}) {k})", bind, tx);
+            if (p.Rest != null)
+            {
+                var rest = Fresh(type, "rest");
+                var n = p.Items.Count.ToString();
+                AddFact(tx, $"(= (alen {rest}) (- (alen {term}) {n}))");
+                AddFact(tx, $"(forall ((i Int)) (=> (and (<= 0 i) (< i (alen {rest}))) (= (select (elems {rest}) i) (select (elems {term}) (+ i {n})))))");
+                BindTerms(p.Rest, type, rest, bind, tx);
+            }
+        }
+        if (p.Fields != null && p.Record != null)
+            foreach (var (name, pat) in p.Fields)
+            {
+                var field = p.Record.Fields.FirstOrDefault(f => f.Name == name);
+                if (field != null) BindTerms(pat, field.Type, $"(s.{p.Record.Name}.{name} {term})", bind, tx);
+            }
     }
 
     private string PatternText(Pattern p) =>
@@ -968,7 +1102,17 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
     private string T(Expr e, Tx tx)
     {
         var term = TCore(e, tx);
-        if (e.Upcast != null) term = $"({Up(e.Type.Decl!, e.Upcast)} {term})";
+        if (e.Upcast != null)
+        {
+            if (e.Type.Kind == TK.Param)
+            {
+                var sort = Sort(e.Type, tx);
+                var fn = $"up.{_cur.Name}.{e.Type.Name}.{e.Upcast.Name}";
+                Declare($"(declare-fun {fn} ({sort}) t.{e.Upcast.Name})");
+                term = $"({fn} {term})";
+            }
+            else term = $"({Up(e.Type.Decl!, e.Upcast)} {term})";
+        }
         if (tx.Checks)
             foreach (var (a, b) in e.ShapeEqs)
                 Oblige(tx, $"(= {DimT(a, tx)} {DimT(b, tx)})", "TN3012", $"tensor dimensions might differ: {a} vs {b}", e.Span,
@@ -1035,13 +1179,47 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
             case Index ix:
             {
                 var (a, at) = (T(ix.Array, tx), T(ix.At, tx));
-                Oblige(tx, InBounds(a, at), "TN3007", $"index might be out of bounds: {Text(ix)}", ix.Span,
-                    "Prove 0 <= index < len(array): add a precondition, a loop invariant, or a guard.");
-                var elem = $"(select (elems {a}) {at})";
+                string index;
+                if (ix.FromEnd)
+                {
+                    Oblige(tx, $"(and (<= 1 {at}) (<= {at} (alen {a})))", "TN3007", $"index from the end might be out of bounds: {Text(ix)}", ix.Span,
+                        "Prove 1 <= k <= len(array). k = 1 is the last element.");
+                    index = $"(- (alen {a}) {at})";
+                }
+                else
+                {
+                    Oblige(tx, InBounds(a, at), "TN3007", $"index might be out of bounds: {Text(ix)}", ix.Span,
+                        "Prove 0 <= index < len(array): add a precondition, a loop invariant, or a guard.");
+                    index = at;
+                }
+                var elem = $"(select (elems {a}) {index})";
                 if (tx.Exec && _cur.Total && ix.Type.Kind == TK.Int) AddFact(tx, InRange(elem));
                 if (tx.Instantiate) Known(tx, ix.Type, elem);
                 return elem;
             }
+            case Slice sl:
+            {
+                var a = T(sl.Array, tx);
+                var start = sl.Start == null ? "0" : T(sl.Start, tx);
+                var end = sl.End == null ? $"(alen {a})" : T(sl.End, tx);
+                Oblige(tx, $"(and (<= 0 {start}) (<= {start} {end}) (<= {end} (alen {a})))", "TN3007",
+                    $"slice might be out of bounds: {Text(sl)}", sl.Span, "Prove 0 <= start <= end <= len(array). The end is exclusive.");
+                var sym = Fresh(sl.Type, "slice");
+                AddFact(tx, $"(= (alen {sym}) (- {end} {start}))");
+                AddFact(tx, $"(forall ((i Int)) (=> (and (<= 0 i) (< i (alen {sym}))) (= (select (elems {sym}) i) (select (elems {a}) (+ {start} i)))))");
+                return sym;
+            }
+            case TupleLit tl:
+            {
+                var args = string.Join(" ", tl.Elems.Select(x => T(x, tx)));
+                return $"(c.Tup{tl.Elems.Count} {args})";
+            }
+            case Query q:
+                return T(q.Desugared!, tx);
+            case FieldAccess fa when fa.EnumCase != null:
+                return $"c.{fa.EnumCase.Name}";
+            case FieldAccess fa when fa.Target.Type.Kind == TK.Tuple:
+                return TupleAt(fa.Target.Type, T(fa.Target, tx), int.Parse(fa.Field, System.Globalization.CultureInfo.InvariantCulture));
             case FieldAccess fa:
             {
                 var term = $"(s.{fa.Target.Type.Name}.{fa.Field} {T(fa.Target, tx)})";
@@ -1053,6 +1231,7 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
             }
             case ArrayLit a:
             {
+                if (a.Spread.Any(s => s)) return TSpread(a, tx);
                 var sort = Sort(a.Type.Elem!, tx);
                 var arr = $"a!{_fresh++}";
                 Declare($"(declare-const {arr} (Array Int {sort}))");
@@ -1135,6 +1314,8 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
                 _ => $"(fp.geq {l} {r})",
             };
         }
+        if (b.Left.Type.Kind == TK.Param && b.Op is "<" or ">" or "<=" or ">=" or "==" or "!=")
+            return Cmp(b.Op, l, r, b.Left.Type);
         switch (b.Op)
         {
             case "/" or "%":
@@ -1286,6 +1467,47 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
         return r;
     }
 
+    /// <summary>An array literal with '..' spreads: concatenation of one-element arrays and the spread arrays.</summary>
+    private string TSpread(ArrayLit a, Tx tx)
+    {
+        var sym = Fresh(a.Type, "spread");
+        var lens = new List<string>();
+        var terms = new List<string>();
+        var spreads = new List<bool>();
+        for (var k = 0; k < a.Elems.Count; k++)
+        {
+            var spread = k < a.Spread.Count && a.Spread[k];
+            spreads.Add(spread);
+            if (spread)
+            {
+                var piece = T(a.Elems[k], tx);
+                lens.Add($"(alen {piece})");
+                terms.Add(piece);
+            }
+            else
+            {
+                lens.Add("1");
+                terms.Add(T(a.Elems[k], tx));
+            }
+        }
+        string Off(int i)
+        {
+            var e = "0";
+            for (var k = 0; k < i; k++) e = $"(+ {e} {lens[k]})";
+            return e;
+        }
+        AddFact(tx, $"(= (alen {sym}) {Off(a.Elems.Count)})");
+        for (var k = 0; k < a.Elems.Count; k++)
+        {
+            var at = Off(k);
+            if (spreads[k])
+                AddFact(tx, $"(forall ((j Int)) (=> (and (<= 0 j) (< j {lens[k]})) (= (select (elems {sym}) (+ {at} j)) (select (elems {terms[k]}) j))))");
+            else
+                AddFact(tx, $"(= (select (elems {sym}) {at}) {terms[k]})");
+        }
+        return sym;
+    }
+
     private string TMatch(MatchExpr m, Tx tx)
     {
         var sc = T(m.Scrutinee, tx);
@@ -1295,20 +1517,12 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
         {
             var cond = PatternCond(p, m.Scrutinee.Type, sc, earlier, tx);
             var bound = new List<string>();
-            if (p.Resolved != null)
+            BindTerms(p, m.Scrutinee.Type, sc, (name, term, ty) =>
             {
-                var map = Checker.Map(p.Resolved.Owner.TypeParams, m.Scrutinee.Type.Args);
-                for (var k = 0; k < p.Binders.Count; k++)
-                {
-                    if (p.Binders[k] == "_") continue;
-                    var field = p.Resolved.Fields[k];
-                    var term = $"(s.{p.Resolved.Name}.{field.Name} {sc})";
-                    tx.Bound[p.Binders[k]] = term;
-                    bound.Add(p.Binders[k]);
-                    if (tx.Instantiate && RefineFact(field.Type.Subst(map, new Dictionary<string, Dim>()), term, tx) is { } fact)
-                        AddFact(tx, $"(=> {cond} {fact})");
-                }
-            }
+                tx.Bound[name] = term;
+                bound.Add(name);
+                if (tx.Instantiate && RefineFact(ty, term, tx) is { } fact) AddFact(tx, $"(=> {cond} {fact})");
+            }, tx);
             arms.Add((cond, Guarded(tx, cond, () => T(body, tx))));
             foreach (var b in bound) tx.Bound.Remove(b);
         }

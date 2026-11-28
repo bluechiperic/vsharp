@@ -220,6 +220,8 @@ public static class Rt
         double d => d.ToString("R", CultureInfo.InvariantCulture),
         decimal m => m.ToString(CultureInfo.InvariantCulture),
         DateOnly d => Str(d),
+        Enum e => e.GetType().Name + "." + e,
+        System.Runtime.CompilerServices.ITuple t => "(" + string.Join(", ", Enumerable.Range(0, t.Length).Select(i => Format(t[i], true))) + ")",
         Array a => "[" + string.Join(", ", a.Cast<object?>().Select(x => Format(x, true))) + "]",
         IVSharpCollection c => c.Format(x => Format(x, true)),
         _ when v.GetType().IsGenericType && v.GetType().GetGenericTypeDefinition() == typeof(Tensor<>) => v.ToString()!,
@@ -332,6 +334,16 @@ public static class Rt
     }
 
     /// <summary>The first <paramref name="n"/> elements, or the whole array when <paramref name="n"/> is longer.</summary>
+    /// <summary>The half-open slice a[start..end]. start and end are in range; the verifier proves it.</summary>
+    public static T[] Slice<T>(T[] a, long start, long end)
+    {
+        if (start < 0 || end < start || end > a.LongLength) throw new ArgumentOutOfRangeException(nameof(start));
+        var n = (int)(end - start);
+        var r = new T[n];
+        Array.Copy(a, (int)start, r, 0, n);
+        return r;
+    }
+
     public static T[] Take<T>(T[] a, long n)
     {
         if (n < 0) throw new ArgumentOutOfRangeException(nameof(n));

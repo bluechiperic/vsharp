@@ -96,6 +96,18 @@ public class CompilerTests
         2
         ["a", "b", "", "c"]
         4
+        [1, 2]
+        [3, 4]
+        [1, 2]
+        []
+        [11, 22]
+        [1, 1, 2, 2]
+        [1, 2, 3]
+        2
+        []
+        1
+        4
+        11
 
         """)]
     public void Sample_verifies_compiles_to_il_and_runs(string sample, string expectedOutput)

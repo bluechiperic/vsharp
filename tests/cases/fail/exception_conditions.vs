@@ -5,7 +5,7 @@ exception Frozen
 
 exception Short(need: Int)
 
-fn take(balance: Int, amount: Int, frozen: Bool) -> Int
+fn withdraw(balance: Int, amount: Int, frozen: Bool) -> Int
   requires amount > 0
   ensures result == balance - amount
   throws Frozen when frozen
@@ -20,7 +20,7 @@ fn take(balance: Int, amount: Int, frozen: Bool) -> Int
 fn careless(balance: Int, amount: Int) -> Int
   requires amount > 0
 {
-  return take(balance: balance, amount: amount, frozen: false)
+  return withdraw(balance: balance, amount: amount, frozen: false)
 }
 
 // The condition promised to callers is narrower than the code.
@@ -36,7 +36,7 @@ fn order(balance: Int) -> Int {
   var x = 0
   try {
     set x = 1
-    let r = take(balance: balance, amount: 1, frozen: false)
+    let r = withdraw(balance: balance, amount: 1, frozen: false)
     set x = 2
     return r
   } catch Short(need) {

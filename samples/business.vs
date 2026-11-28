@@ -113,6 +113,59 @@ fn bits(mask: Int) -> Bool
   return has_bit(mask, 0)
 }
 
+fn prefix(xs: Array[Int], n: Int) -> Array[Int]
+  requires 0 <= n && n <= len(xs)
+  ensures len(result) == n
+  ensures n > 0 ==> result[0] == xs[0]
+{
+  return take(xs, n)
+}
+
+fn rest(xs: Array[Int], n: Int) -> Array[Int]
+  requires 0 <= n && n <= len(xs)
+  ensures len(result) == len(xs) - n
+{
+  return skip(xs, n)
+}
+
+fn pairs(xs: Array[Int], ys: Array[Int]) -> Array[Int]
+  requires len(xs) == len(ys)
+  ensures len(result) == len(xs)
+  ensures len(xs) > 0 ==> result[0] == xs[0] + ys[0]
+{
+  return zip(xs, ys, (x, y) => x + y)
+}
+
+fn flatten_empty(xs: Array[Int]) -> Array[Int]
+  ensures len(xs) == 0 ==> len(result) == 0
+{
+  return flat_map(xs, x => [x])
+}
+
+fn uniques(xs: Array[Int]) -> Array[Int]
+  ensures len(result) <= len(xs)
+{
+  return distinct(xs)
+}
+
+fn one_unique() -> Int
+  ensures result == 1
+{
+  return len(distinct([1, 1]))
+}
+
+fn repeated() -> Int
+  ensures result == 4
+{
+  return len(flat_map([1, 2], x => [x, x]))
+}
+
+fn first_pair() -> Int
+  ensures result == 11
+{
+  return zip([1], [10], (x, y) => x + y)[0]
+}
+
 fn main() -> Unit effects io {
   let v = Visit(patient: "Ann", day: date(2024, 2, 29), minutes: 75, fee: 12.50m)
   let w = Visit(patient: "Bob", day: date(2024, 3, 1), minutes: 30, fee: 7m)
@@ -146,4 +199,17 @@ fn main() -> Unit effects io {
   print set_size(set_of(["a", "b", "a"]))
   print str_split("a,b,,c", ",")
   print to_str(day_of_week(date(2026, 11, 26)))
+  print prefix([1, 2, 3, 4], 2)
+  print rest([1, 2, 3, 4], 2)
+  print take([1, 2], 5)
+  print skip([1, 2], 5)
+  print pairs(xs: [1, 2], ys: [10, 20])
+  print flat_map([1, 2], x => [x, x])
+  print uniques([1, 2, 1, 3, 2])
+  print len(distinct([v, Visit(patient: "Ann", day: date(2024, 2, 29), minutes: 75, fee: 12.5m), w]))
+  let none: Array[Int] = []
+  print flatten_empty(none)
+  print one_unique()
+  print repeated()
+  print first_pair()
 }

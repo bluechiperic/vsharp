@@ -67,7 +67,7 @@ public static class Explain
             "A multi-file module is compiled from files that all start with the same 'module Name' line. Each file may add 'total' for its own functions.",
             "// a.vs\nmodule Scheduling\n// b.vs\nmodule Scheduling total"),
         new("TN2023", "lambda misuse",
-            "Lambdas ('x => e', '(acc, x) => e') are only allowed as arguments of collection builtins (map, filter, any, all, count, find, find_last, sum_by, min_by, max_by, sort_by, sort_by_desc, group_by, to_map, fold). They are inlined, must be pure, and must take the number of parameters the builtin expects.",
+            "Lambdas ('x => e', '(acc, x) => e') are only allowed as arguments of collection builtins (map, filter, any, all, count, find, find_last, sum_by, min_by, max_by, sort_by, sort_by_desc, group_by, to_map, fold, flat_map, zip). They are inlined, must be pure, and must take the number of parameters the builtin expects.",
             "let big = filter(xs, x => x > 10)"),
         new("TN2024", "break or continue outside a loop",
             "'break' leaves the innermost 'while' or 'for' loop and 'continue' starts its next iteration; neither is allowed outside a loop."),

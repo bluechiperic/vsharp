@@ -20,7 +20,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
     public static readonly HashSet<string> LambdaBuiltins =
     [
         "map", "filter", "any", "all", "count", "find", "find_last", "sum_by", "min_by", "max_by", "sort_by", "sort_by_desc",
-        "group_by", "to_map", "fold",
+        "group_by", "to_map", "fold", "flat_map", "zip",
     ];
 
     /// <summary>Strings, decimals, dates, collections, maps, sets and options. Variables may reuse these names.</summary>
@@ -30,7 +30,7 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
         "str_lower", "str_split", "str_join", "str_eq_ignore_case", "str_is_blank", "to_str", "parse_int", "parse_decimal",
         "parse_date", "parse_time", "to_decimal", "dec_round", "to_int", "to_int32", "has_bit",
         "date", "is_valid_date", "add_days", "days_between", "day_of_week", "year", "month", "day",
-        "append", "concat",
+        "append", "concat", "take", "skip", "distinct",
         "map_empty", "map_put", "map_get", "map_has", "map_remove", "map_size", "map_keys", "map_values", "map_get_or",
         "set_empty", "set_of", "set_add", "set_has", "set_size", "set_items",
         "is_some", "is_none", "unwrap_or",
@@ -1910,12 +1910,51 @@ public sealed class Checker(ModuleDecl module, DiagnosticBag diags, IReadOnlyLis
                 Arg(1, TType.ArrayOf(e));
                 return TType.ArrayOf(e);
             }
+            case "take" or "skip":
+            {
+                if (!Arity(2)) return TType.Error;
+                var e = Elem(0);
+                Arg(1, TType.Int);
+                return e == null ? TType.Error : TType.ArrayOf(e);
+            }
+            case "distinct":
+            {
+                if (!Arity(1)) return TType.Error;
+                var e = Elem(0);
+                if (e == null) return TType.Error;
+                if (!e.IsEquatable)
+                    diags.Error("TN2002", c.Args[0].Span, $"'distinct' compares elements with '==', and {e} has no '=='",
+                        "Use Int, Int32, Bool, String, Date, Decimal, or records and unions of those.");
+                return TType.ArrayOf(e);
+            }
             case "map":
             {
                 if (!Arity(2)) return TType.Error;
                 var e = Elem(0);
                 var u = e == null ? Lam(1, TType.Error) : Lam(1, e);
                 return u.IsError || e == null ? TType.Error : TType.ArrayOf(u.Base);
+            }
+            case "flat_map":
+            {
+                if (!Arity(2)) return TType.Error;
+                var e = Elem(0);
+                var u = Lam(1, e ?? TType.Error);
+                if (u.IsError || e == null) return TType.Error;
+                if (u.Kind != TK.Array)
+                {
+                    diags.Error("TN2002", ((Lambda)c.Args[1]).Body.Span, $"'flat_map' needs a lambda that returns an array, not {u}");
+                    return TType.Error;
+                }
+                return TType.ArrayOf(u.Elem!);
+            }
+            case "zip":
+            {
+                if (!Arity(3)) return TType.Error;
+                var x = Elem(0);
+                var y = Elem(1);
+                var u = Lam(2, x ?? TType.Error, y ?? TType.Error);
+                if (u.IsError || x == null || y == null) return TType.Error;
+                return TType.ArrayOf(u.Base);
             }
             case "filter" or "any" or "all" or "count" or "find" or "find_last":
             {

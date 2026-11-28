@@ -1504,6 +1504,13 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
                 Args();
                 _il.Emit(OpCodes.Call, RtGeneric(c.Name == "append" ? nameof(Rt.Append) : nameof(Rt.Concat), Clr(c.Type.Elem!)));
                 return true;
+            case "take" or "skip" or "distinct":
+            {
+                Args();
+                var helper = c.Name switch { "take" => nameof(Rt.Take), "skip" => nameof(Rt.Skip), _ => nameof(Rt.Distinct) };
+                _il.Emit(OpCodes.Call, RtGeneric(helper, Clr(c.Type.Elem!)));
+                return true;
+            }
             case "map_empty" or "set_empty":
                 _il.Emit(OpCodes.Call, On(Clr(c.Type), "Empty"));
                 return true;
@@ -1654,6 +1661,42 @@ public sealed class Emitter(ModuleDecl module, IReadOnlyList<string> sources, bo
             case "map":
                 _il.Emit(OpCodes.Ldloc, Results(lam));
                 break;
+            case "flat_map":
+                _il.Emit(OpCodes.Ldloc, Results(lam));
+                _il.Emit(OpCodes.Call, RtGeneric(nameof(Rt.Flatten), Clr(lam.Body.Type.Elem!)));
+                break;
+            case "zip":
+            {
+                var other = Store(c.Args[1]);
+                var yElem = Clr(c.Args[1].Type.Elem!);
+                var rt = Clr(lam.Body.Type);
+                var results = Temp(rt.MakeArrayType());
+                var x = Scoped(lam.Params[0], elemT, undo);
+                var y = Scoped(lam.Params[1], c.Args[1].Type.Elem!, undo);
+                var v = Temp(rt);
+                _il.Emit(OpCodes.Ldloc, arr);
+                _il.Emit(OpCodes.Ldlen);
+                _il.Emit(OpCodes.Conv_I4);
+                _il.Emit(OpCodes.Newarr, rt);
+                _il.Emit(OpCodes.Stloc, results);
+                Loop(i =>
+                {
+                    LoadElem(i);
+                    _il.Emit(OpCodes.Stloc, x);
+                    _il.Emit(OpCodes.Ldloc, other);
+                    _il.Emit(OpCodes.Ldloc, i);
+                    _il.Emit(OpCodes.Ldelem, yElem);
+                    _il.Emit(OpCodes.Stloc, y);
+                    E(lam.Body);
+                    _il.Emit(OpCodes.Stloc, v);
+                    _il.Emit(OpCodes.Ldloc, results);
+                    _il.Emit(OpCodes.Ldloc, i);
+                    _il.Emit(OpCodes.Ldloc, v);
+                    _il.Emit(OpCodes.Stelem, rt);
+                });
+                _il.Emit(OpCodes.Ldloc, results);
+                break;
+            }
             case "filter":
                 _il.Emit(OpCodes.Ldloc, arr);
                 _il.Emit(OpCodes.Ldloc, Results(lam));

@@ -331,6 +331,52 @@ public static class Rt
         return r;
     }
 
+    /// <summary>The first <paramref name="n"/> elements, or the whole array when <paramref name="n"/> is longer.</summary>
+    public static T[] Take<T>(T[] a, long n)
+    {
+        if (n < 0) throw new ArgumentOutOfRangeException(nameof(n));
+        var k = n >= a.Length ? a.Length : (int)n;
+        var r = new T[k];
+        Array.Copy(a, r, k);
+        return r;
+    }
+
+    /// <summary>The array after dropping <paramref name="n"/> elements, or empty when <paramref name="n"/> is past the end.</summary>
+    public static T[] Skip<T>(T[] a, long n)
+    {
+        if (n < 0) throw new ArgumentOutOfRangeException(nameof(n));
+        if (n >= a.Length) return [];
+        var start = (int)n;
+        var r = new T[a.Length - start];
+        Array.Copy(a, start, r, 0, r.Length);
+        return r;
+    }
+
+    /// <summary>The first occurrence of each value, in the order it appears. Equality is <see cref="EqualityComparer{T}.Default"/>.</summary>
+    public static T[] Distinct<T>(T[] a)
+    {
+        var seen = new HashSet<T>();
+        var r = new List<T>(a.Length);
+        foreach (var x in a)
+            if (seen.Add(x)) r.Add(x);
+        return [.. r];
+    }
+
+    /// <summary>The arrays of <paramref name="parts"/>, one after another.</summary>
+    public static T[] Flatten<T>(T[][] parts)
+    {
+        var n = 0;
+        foreach (var p in parts) n += p.Length;
+        var r = new T[n];
+        var at = 0;
+        foreach (var p in parts)
+        {
+            p.CopyTo(r, at);
+            at += p.Length;
+        }
+        return r;
+    }
+
     public static T[] Filter<T>(T[] items, bool[] keep)
     {
         var r = new List<T>();

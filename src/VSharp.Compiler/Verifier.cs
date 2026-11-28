@@ -1637,6 +1637,43 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
                 Fact(r, $"(forall (({i} Int)) (=> (and (<= 0 {i}) (< {i} (alen {a[0]}))) (= (select (elems {r}) {i}) (select (elems {a[0]}) {i}))))");
                 return Fact(r, $"(forall (({i} Int)) (=> (and (<= 0 {i}) (< {i} (alen {a[1]}))) (= (select (elems {r}) (+ (alen {a[0]}) {i})) (select (elems {a[1]}) {i}))))");
             }
+            case "take" or "skip":
+            {
+                // n >= 0 is proved, then assumed, so a later fact can treat the copied length as non-negative.
+                Oblige(tx, $"(<= 0 {a[1]})", "TN3007", $"the count passed to '{c.Name}' might be negative: {Text(c)}", c.Span,
+                    "Prove 0 <= n. take keeps a prefix and skip drops a prefix; a negative count has no meaning.");
+                var src = a[0];
+                var n = a[1];
+                var len = $"(alen {src})";
+                var k = c.Name == "take" ? $"(ite (< {n} {len}) {n} {len})" : $"(ite (< {n} {len}) (- {len} {n}) 0)";
+                var r = FreshIn(tx, c.Type, c.Name);
+                var idx = $"i!{_fresh++}";
+                var from = c.Name == "take" ? idx : $"(+ {idx} {n})";
+                Fact(r, $"(= (alen {r}) {k})");
+                return Fact(r, $"(forall (({idx} Int)) (=> (and (<= 0 {idx}) (< {idx} (alen {r}))) (= (select (elems {r}) {idx}) (select (elems {src}) {from}))))");
+            }
+            case "distinct":
+            {
+                // cnt(k) is how many of the first k elements are the first occurrence of their value, so the result
+                // length is exact for a concrete array and a recurrence for a symbolic one, the same shape as filter.
+                var src = a[0];
+                var len = $"(alen {src})";
+                var i = $"i!{_fresh++}";
+                var j = $"j!{_fresh++}";
+                string ElemAt(string idx) => $"(select (elems {src}) {idx})";
+                var first = $"(not (exists (({j} Int)) (and (<= 0 {j}) (< {j} {i}) (= {ElemAt(j)} {ElemAt(i)}))))";
+                string At(string term, string idx) => Replace(term, i, idx);
+                var cnt = FreshFn(tx, ["Int"], "Int", "distinct.n");
+                var k = $"k!{_fresh++}";
+                var r = FreshIn(tx, c.Type, "distinct");
+                Fact(r, $"(= {cnt(["0"])} 0)");
+                Fact(r, $"(forall (({k} Int)) {Triggered($"(=> (and (< 0 {k}) (<= {k} {len})) (= {cnt([k])} (+ {cnt([$"(- {k} 1)"])} (ite {At(first, $"(- {k} 1)")} 1 0))))", cnt([k]))})");
+                Fact(r, $"(and (= (alen {r}) {cnt([len])}) (<= 0 (alen {r})) (<= (alen {r}) {len}))");
+                var w = FreshFn(tx, ["Int"], "Int", "distinct.w");
+                var range = $"(and (<= 0 {i}) (< {i} {len}))";
+                var link = $"(=> (and {range} {first}) (and (= {w([cnt([i])])} {i}) (= (select (elems {r}) {cnt([i])}) {ElemAt(i)})))";
+                return Fact(r, $"(forall (({i} Int)) {Triggered(link, ElemAt(i))})");
+            }
             case "map_empty" or "set_empty":
             {
                 var key = c.Type.Kind == TK.Map ? c.Type.Key : c.Type.Elem!;
@@ -1731,9 +1768,9 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
     }
 
     /// <summary>
-    /// Collection builtins that take a lambda. Each is described exactly where that is cheap (map, any, all, count,
-    /// fold, sum_by, filter and find through prefix functions) and by its key properties otherwise (sort_by: sorted
-    /// permutation; group_by and to_map: every key present).
+    /// Collection builtins that take a lambda. Each is described exactly where that is cheap (map, flat_map, zip, any,
+    /// all, count, fold, sum_by, filter and find through prefix functions) and by its key properties otherwise
+    /// (sort_by: a sorted permutation; group_by and to_map: every key present).
     /// </summary>
     private string TLambdaBuiltin(Call c, Tx tx)
     {
@@ -1750,7 +1787,7 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
             if (tx.Instantiate) foreach (var f in facts) AddFact(tx, f);
             return term;
         }
-        var lam = (Lambda)c.Args[c.Name is "fold" or "to_map" ? 2 : 1];
+        var lam = (Lambda)c.Args[c.Name is "fold" or "to_map" or "zip" ? 2 : 1];
         string Forall(string body, string? pattern = null) =>
             pattern == null ? $"(forall (({i} Int)) (=> {range} {body}))" : $"(forall (({i} Int)) {Triggered($"(=> {range} {body})", pattern)})";
         string Exists(string body) => $"(exists (({i} Int)) (and {range} {body}))";
@@ -1779,6 +1816,30 @@ public sealed class Verifier(ModuleDecl module, DiagnosticBag diags, IReadOnlyLi
             {
                 var p = Apply(tx, lam, i, range, E(i));
                 var r = FreshIn(tx, c.Type, "map");
+                facts.Add($"(= (alen {r}) {n})");
+                facts.Add(Forall($"(= (select (elems {r}) {i}) {p})", $"(select (elems {r}) {i})"));
+                return Done(r);
+            }
+            case "flat_map":
+            {
+                // off(k) is the total length of the first k pieces, so the result is their concatenation in order.
+                var piece = Apply(tx, lam, i, range, E(i));
+                if (TypeFact(lam.Body.Type, piece) is { } pf) facts.Add($"(forall (({i} Int)) (=> {range} {pf}))");
+                var off = Prefix("Int", "flat", "0", (prev, at) => $"(+ {prev} (alen {At(piece, at)}))");
+                var r = FreshIn(tx, c.Type, "flat");
+                facts.Add($"(= (alen {r}) {off([n])})");
+                var j = $"j!{_fresh++}";
+                facts.Add($"(forall (({i} Int) ({j} Int)) (=> (and {range} (<= 0 {j}) (< {j} (alen {piece}))) (= (select (elems {r}) (+ {off([i])} {j})) (select (elems {piece}) {j}))))");
+                return Done(r);
+            }
+            case "zip":
+            {
+                var b = T(c.Args[1], tx);
+                Oblige(tx, $"(= {n} (alen {b}))", "TN3007", $"the arrays passed to 'zip' might have different lengths: {Text(c)}", c.Span,
+                    "Prove len(xs) == len(ys). zip pairs xs[i] with ys[i].");
+                var p = Apply(tx, lam, i, range, E(i), $"(select (elems {b}) {i})");
+                if (TypeFact(lam.Body.Type, p) is { } pf) facts.Add($"(forall (({i} Int)) (=> {range} {pf}))");
+                var r = FreshIn(tx, c.Type, "zip");
                 facts.Add($"(= (alen {r}) {n})");
                 facts.Add(Forall($"(= (select (elems {r}) {i}) {p})", $"(select (elems {r}) {i})"));
                 return Done(r);

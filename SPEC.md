@@ -154,7 +154,7 @@ Comments are `//` to end of line. Whitespace, including newlines, is insignifica
 - **Comparisons do not chain.** `a <= b <= c` is a syntax error with a hint to write `a <= b && b <= c`.
 - **`return` always takes a value.** A `Unit` function returns `()` or falls off the end.
 - **No user-defined operators and no operator overloading.** Tensor arithmetic uses named functions (`matmul`, `add`), so shapes are checked at a named call site.
-- **Lambdas exist only as arguments of collection builtins** (`filter(xs, x => x > 10)`; `TN2023`). They are inlined as loops, so there are no closures, no function values and no higher-order contracts for the verifier to reason about. Each builtin has a fixed, exact (or partial, where noted) specification instead.
+- **Lambdas exist only as arguments of collection builtins** (`filter(xs, x => x > 10)`, `flat_map(xs, x => [x])`, `zip(xs, ys, (x, y) => x + y)`; `TN2023`). They are inlined as loops, so there are no closures, no function values and no higher-order contracts for the verifier to reason about. Each builtin has a fixed, exact (or partial, where noted) specification instead.
 - **`for` needs no `decreases`.** It counts up to a bound fixed on entry, so it always terminates. `break` and `continue` apply to the innermost `for` or `while` (`TN2024`).
 - **Generic parameters are not annotated with their kind.** In `fn dense[B, I, O, T](...)`, a name used inside a `Tensor[...]` shape is a dimension parameter; any other is a type parameter. Using one name as both is an error.
 
@@ -219,6 +219,9 @@ These exist so that line-of-business logic (schedules, authorizations, invoices)
 | `date(y, m, d)`, `is_valid_date`, `add_days`, `days_between`, `day_of_week`, `year`, `month`, `day` | `date` needs a valid date and `add_days` must stay in range (`TN3015`); `day_of_week` is 0 for Sunday, as `System.DayOfWeek` | Exact calendar |
 | `has_bit(mask, bit)` | Bit `0 <= bit < 63` of the two's-complement mask (`TN3007` otherwise) | Exact |
 | `append`, `concat`, `map`, `filter`, `any`, `all`, `count`, `find`, `find_last`, `sum_by`, `fold` | Inlined loops | Exact |
+| `take(xs, n)`, `skip(xs, n)` | `0 <= n` (`TN3007`). `take` keeps the first `min(n, len(xs))` elements; `skip` drops that many, and is empty when `n` is past the end | Exact |
+| `distinct(xs)` | The first occurrence of each value, in order. Elements must be comparable with `==` | Exact |
+| `flat_map(xs, x => ys)`, `zip(xs, ys, (x, y) => e)` | `flat_map` concatenates the arrays the lambda returns. `zip` needs `len(xs) == len(ys)` (`TN3007`) and sets `result[i]` to the lambda at `xs[i]` and `ys[i]` | Exact |
 | `min_by`, `max_by`, `sort_by`, `sort_by_desc` | Ties keep the first element; sorting is stable | `sort_by`: a sorted permutation |
 | `group_by`, `to_map` | Keys in first-occurrence order; `to_map` keeps the last value per key | Partial: every key is present |
 | `map_empty`, `map_put`, `map_get` (an `Option`), `map_get_or`, `map_has`, `map_remove`, `map_size`, `map_keys`, `map_values` | | Exact membership and values; key order not modelled |
@@ -554,7 +557,8 @@ fn twice(src: Source, key: Int) -> Int effects async
 | `Int32`, `Decimal`, `String`, `Date`, `Map`, `Set` | `int`, `decimal`, `string`, `DateOnly`, `VSharp.Runtime.Map<K, V>`, `VSharp.Runtime.Set<T>` |
 | Record field `x` | Private field `x$` and public get-only property `x`; structural `Equals`, `GetHashCode`, `ToString` |
 | `for`, `break`, `continue` | Branches; an array loop reads the length once |
-| `map`, `filter`, `fold` and the other lambda builtins | Inlined loops; sorting and grouping compute a key array, then call `VSharp.Runtime.Rt` |
+| `map`, `filter`, `fold` and the other lambda builtins | Inlined loops; sorting, grouping and `flat_map` then call `VSharp.Runtime.Rt` |
+| `take`, `skip`, `distinct` | Calls into `VSharp.Runtime.Rt` |
 | `const` | Inlined: each use evaluates the constant's expression in place |
 | `update`, `fill`, tensor operations, `print` | Calls into `VSharp.Runtime` (`TensorOps`, or `DeviceOps` in `device` functions) |
 | `assert`, `invariant`, `decreases`, quantifiers, ghost statements, lemma calls | Nothing: proved, then erased |

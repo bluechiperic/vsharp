@@ -685,6 +685,7 @@ dotnet run --project src/VSharp.Compiler -- run samples/train.vs
 | `exceptions.vs` | Exceptions with `throws ... when` conditions, a guarded call that needs no `try`, catch-precise `ensures`, propagation, `break`/`continue` across `try`, a bound .NET exception (`FormatException` from `Decimal.Parse`), an interface method that throws, `await` inside `try` and `catch` |
 | `scheduling/` | A three-file module porting recurrence, appointment-status and authorization-limit logic |
 | `orders/Orders.vs` | An Entity Framework boundary: `OrderStore` is implemented in C#, and the decisions are proved from its contract |
+| `widgets/Widgets.vs` | A C# entity rebuilds a V# `Widget` from its columns and calls the proved methods |
 
 ### Diagnostics
 

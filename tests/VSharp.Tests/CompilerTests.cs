@@ -67,6 +67,7 @@ public class CompilerTests
     [InlineData("exceptions.vs", "70\nErr(error: \"cannot withdraw 500 from 100\")\nErr(error: \"account is frozen\")\n" +
         "Ok(value: Account(owner: \"alice\", balance: 60, frozen: false))\ntransfer refused: 200 > 100\n2\n12.50\n0\n20\n0\nbob is frozen\n")]
     [InlineData("orders/Orders.vs", "4.50\nOrder(id: 1, sku: \"pen\", quantity: 3, unit_price: 2)\n8.50\n3\n")]
+    [InlineData("widgets/Widgets.vs", "5.00\nWidget(sku: \"bolt\", on_hand: 4, price: 2)\n7\n")]
     [InlineData("business.vs", """
         Ann on 2024-02-29: 75 min
         2024-03-04

@@ -78,6 +78,66 @@ The syntax has one way to say each thing, chosen so a model has fewer silent mis
 - **Every loop and every recursion ends.** A `for` is bounded. A `while` or a recursive function states a `decreases` measure that shrinks. An agent cannot leave a hang for a test run to discover.
 - **Overflow does not wrap.** `Int` arithmetic traps, or, in `total` mode, the compiler proves it cannot happen.
 
+## A verified class inside a C# entity
+
+Entity Framework tracks a mutable row. The decisions live on a V# class. The class is immutable, and its constructor checks the invariants. The entity rebuilds that value from its columns, calls a proved method, and copies the result back onto the row.
+
+`samples/widgets` is the example. `Widget` is the proved class:
+
+```
+class Widget(sku: String, on_hand: Int, price: Decimal) {
+  invariant str_len(self.sku) > 0
+  invariant self.on_hand >= 0
+  invariant self.price >= 0m
+
+  fn worth(self) -> Decimal
+    ensures result == self.price * to_decimal(self.on_hand)
+    ensures result >= 0m
+  {
+    return self.price * to_decimal(self.on_hand)
+  }
+
+  fn repriced(self, price: Decimal) -> Widget
+    requires price >= 0m
+    ensures result.sku == self.sku
+    ensures result.on_hand == self.on_hand
+    ensures result.price == price
+  {
+    return self with { price: price }
+  }
+
+  fn restocked(self, amount: Int) -> Widget
+    requires amount >= 0
+    ensures result.sku == self.sku
+    ensures result.price == self.price
+    ensures result.on_hand == self.on_hand + amount
+  {
+    return self with { on_hand: self.on_hand + amount }
+  }
+}
+```
+
+`WidgetEntity` is the tracked row. `Worth`, `Reprice`, and `Restock` are the paths that use the proved class. The entity's id stays in C#.
+
+```csharp
+public decimal Worth() => Verified().worth();
+
+public void Reprice(decimal price) => Apply(Verified().repriced(price));
+
+public void Restock(long amount) => Apply(Verified().restocked(amount));
+
+private Widget Verified() => new(Sku ?? "", OnHand, Price);
+
+private void Apply(Widget next)
+{
+    Sku = next.sku;
+    OnHand = next.on_hand;
+    Price = next.price;
+}
+```
+
+`Verified()` runs the `Widget` constructor, so a blank sku or a negative price fails before `worth` or `repriced` runs. `repriced` checks `price >= 0` at the public entry point, and `restocked` checks `amount >= 0`. `Apply` copies the returned value onto the columns Entity Framework saves. A later call checks whatever is in those columns.
+
 ## Build and run
 
 The compiler targets the .NET 10 SDK. Verification links Z3 4.12.2. The `Microsoft.Z3` package on NuGet ships an x64-only managed assembly and no Linux native, so `build/fetch-z3.sh` downloads the official release archives, keeps the AnyCPU binding, and packs them into a local feed the solution restores.
@@ -177,4 +237,4 @@ Install steps are in each directory's README.
 - [SPEC.md](SPEC.md) is the language: syntax, contracts, verification, effects, and the IL the compiler emits.
 - [docs/vsharp-primer.html](docs/vsharp-primer.html) is an introduction for C# developers, built around the verifier.
 - [examples/bank.md](examples/bank.md) walks through a transfer function, with the real compiler output from each wrong version.
-- `samples/` is one file per feature. `samples/search.vs` is the binary search above, proved. `samples/orders` keeps Entity Framework on the C# side of an `OrderStore` contract and proves the decisions made from the values that contract returns.
+- `samples/` is one file per feature. `samples/search.vs` is the binary search above, proved. `samples/orders` keeps Entity Framework on the C# side of an `OrderStore` contract. `samples/widgets` is the entity pattern above: a tracked row rebuilds a proved `Widget` and copies the result back.

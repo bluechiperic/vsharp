@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>VSharp.Samples</RootNamespace>
+    <AssemblyName>VSharp.WidgetEntity.Tests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.15" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VSharp.Compiler\VSharp.Compiler.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\..\src\VSharp.Runtime\VSharp.Runtime.csproj" />
+    <Reference Include="Widgets">
+      <HintPath>$(IntermediateOutputPath)widgets\Widgets.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- The verified module is an input of this project. vsharpc writes Widgets.dll, and the entity compiles against it. -->
+  <Target Name="CompileWidgets" BeforeTargets="ResolveAssemblyReferences" DependsOnTargets="ResolveProjectReferences">
+    <PropertyGroup>
+      <_VSharpCompilerDll>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\src\VSharp.Compiler\bin\$(Configuration)\net10.0\vsharpc.dll'))</_VSharpCompilerDll>
+      <_WidgetsOut>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)widgets'))</_WidgetsOut>
+      <_WidgetsDll>$(_WidgetsOut)\Widgets.dll</_WidgetsDll>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_VSharpCompilerDll)')" Text="vsharpc was not built at $(_VSharpCompilerDll)." />
+    <MakeDir Directories="$(_WidgetsOut)" />
+    <Exec Command="dotnet exec &quot;$(_VSharpCompilerDll)&quot; build &quot;$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)Widgets.vs'))&quot; --out &quot;$(_WidgetsDll)&quot;" />
+  </Target>
+
+  <Target Name="CleanWidgets" BeforeTargets="Clean">
+    <RemoveDir Directories="$(IntermediateOutputPath)widgets" />
+  </Target>
+
+</Project>
